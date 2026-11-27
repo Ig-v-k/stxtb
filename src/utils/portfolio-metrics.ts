@@ -36,6 +36,12 @@ type ReturnPeriod = {
 
 const DAY_MS = 86_400_000;
 const INSUFFICIENT_HISTORY = 'Н/Д';
+// Регрессия на рынок (бета, R², TE, IR, Трейнор, Йенсен) по 2–3 точкам бессмысленна: R² по двум точкам всегда 1.
+const MIN_REGRESSION_PERIODS = 4;
+const NOT_ENOUGH_FOR_REGRESSION = `— (нужно не менее ${MIN_REGRESSION_PERIODS} периодов)`;
+// Как в GIPS: доходность за срок меньше года не пересчитывается в годовую — растягивание даёт ложные цифры.
+const MIN_ANNUALIZATION_DAYS = 365;
+const LESS_THAN_YEAR = '— (история меньше года)';
 
 function formatNumber(value: number) {
   return formatDecimal(value);
@@ -109,11 +115,34 @@ function getSnapshot(report: ImportedReport): Snapshot | null {
   };
 }
 
+// Денежные потоки для снимка без пополнений/выводов (PDF): из другого отчёта той же валюты
+// с датированными операциями (XLSX), если его период целиком покрывает период снимка.
+function getNetFlowFromCashFlows(snapshot: Snapshot, sources: ImportedReport[]) {
+  const source = sources.find(
+    (report) =>
+      report.period?.kind === 'range' &&
+      report.period.start <= snapshot.start &&
+      report.period.end >= snapshot.end
+  );
+  if (!source?.cashFlows) {
+    return null;
+  }
+  return source.cashFlows
+    .filter((flow) => flow.date >= snapshot.start && flow.date <= snapshot.end)
+    .reduce((sum, flow) => sum + flow.amount, 0);
+}
+
 function getSnapshots(reports: ImportedReport[], currency?: string) {
-  const snapshots = reports
-    .filter((report) => report.accountCurrency === currency)
+  const sameCurrency = reports.filter((report) => report.accountCurrency === currency);
+  const flowSources = sameCurrency.filter((report) => report.cashFlows && report.cashFlows.length > 0);
+  const snapshots = sameCurrency
     .map(getSnapshot)
     .filter((snapshot): snapshot is Snapshot => snapshot !== null)
+    .map((snapshot) =>
+      snapshot.netFlow === null
+        ? { ...snapshot, netFlow: getNetFlowFromCashFlows(snapshot, flowSources) }
+        : snapshot
+    )
     .sort((first, second) => first.end.localeCompare(second.end));
   const uniqueSnapshots = new Map<string, Snapshot>();
   for (const snapshot of snapshots) {
@@ -121,7 +150,17 @@ function getSnapshots(reports: ImportedReport[], currency?: string) {
       uniqueSnapshots.set(snapshot.end, snapshot);
     }
   }
-  return Array.from(uniqueSnapshots.values());
+  // Снимок, период которого начинается раньше конца предыдущего (например, XLSX «за всю историю»
+  // рядом с квартальными PDF), не продолжает цепочку — он пропускается, а не обрывает её.
+  const chain: Snapshot[] = [];
+  for (const snapshot of uniqueSnapshots.values()) {
+    const previous = chain[chain.length - 1];
+    if (previous && snapshot.start <= previous.end) {
+      continue;
+    }
+    chain.push(snapshot);
+  }
+  return chain;
 }
 
 export function hasBenchmarkHistory(reports: ImportedReport[], currency?: string) {
@@ -331,7 +370,7 @@ export function getBenchmarkMetrics(
   );
   const observedDays = observations.reduce((sum, item) => sum + item.days, 0);
   const annualize = (growth: number) =>
-    growth > 0 && observedDays > 0 ? growth ** (365 / observedDays) - 1 : null;
+    growth > 0 && observedDays >= MIN_ANNUALIZATION_DAYS ? growth ** (365 / observedDays) - 1 : null;
   const annualPortfolio = annualize(portfolioGrowth);
   const annualMarket = annualize(marketGrowth);
   const annualRiskFree = annualize(riskFreeGrowth);
@@ -415,6 +454,8 @@ export function getBenchmarkMetrics(
       ? ` · ${formatNumber(observations.length)}/${formatNumber(periods.length)} периодов с данными бенчмарка`
       : '';
   const samples = observations.length;
+  const regression = (metric: Metric): Metric =>
+    samples >= MIN_REGRESSION_PERIODS ? metric : { ...metric, value: NOT_ENOUGH_FOR_REGRESSION };
   const metrics: Metric[] = [
     {
       // Не альфа в строгом смысле: разница доходностей с S&P 500 (с дивидендами, где они есть в таблице).
@@ -434,8 +475,8 @@ export function getBenchmarkMetrics(
     {
       ...benchmarkMetric(
         'Доходность сверх T-bills',
-        annualExcessVsCash,
-        (value) => `${formatPercent(value)}/год · T-bill 3M`
+        annualExcessVsCash ?? portfolioGrowth - riskFreeGrowth,
+        (value) => `${formatPercent(value)}${annualExcessVsCash === null ? ' за период' : '/год'} · T-bill 3M`
       ),
       id: 'excessOverRiskFree',
       raw: annualExcessVsCash ?? undefined,
@@ -451,24 +492,24 @@ export function getBenchmarkMetrics(
       raw: marketDrawdown,
       samples,
     },
-    benchmarkMetric('Beta', beta, formats.ratio),
-    benchmarkMetric(
+    regression(benchmarkMetric('Beta', beta, formats.ratio)),
+    regression(benchmarkMetric(
       'R²',
       correlation === null ? null : Math.min(1, Math.max(0, correlation ** 2)),
       formats.ratio
-    ),
-    benchmarkMetric(
+    )),
+    regression(benchmarkMetric(
       'Tracking Error',
       activeDeviation === null ? null : activeDeviation * Math.sqrt(periodsPerYear),
       formats.percent
-    ),
-    benchmarkMetric(
+    )),
+    regression(benchmarkMetric(
       'Information Ratio',
       activeDeviation && activeDeviation > 0
         ? (averageActiveReturn / activeDeviation) * Math.sqrt(periodsPerYear)
         : null,
       formats.ratio
-    ),
+    )),
     {
       id: 'upsideDownsideCapture',
       label: 'Upside/Downside Capture',
@@ -484,12 +525,12 @@ export function getBenchmarkMetrics(
       label: 'Active Share',
       value: '— (нужны веса бумаг и состав бенчмарка; тикеры не отправляются наружу)',
     },
-    benchmarkMetric(
+    regression(benchmarkMetric(
       'Treynor',
       beta && beta !== 0 ? annualizedExcessReturn / beta : null,
       formats.percent
-    ),
-    benchmarkMetric('Jensen’s Alpha', riskAdjustedAlpha, formats.percent),
+    )),
+    regression(benchmarkMetric('Jensen’s Alpha', riskAdjustedAlpha, formats.percent)),
     {
       id: 'famaFrenchAlpha',
       label: 'Alpha Fama–French',
@@ -645,7 +686,7 @@ function buildMetrics(
   const periodsPerYear = 365 / averagePeriodDays;
   const cumulativeReturn = returns.reduce((value, result) => value * (1 + result), 1) - 1;
   const annualizedReturn =
-    totalDays > 0 && cumulativeReturn > -1
+    totalDays >= MIN_ANNUALIZATION_DAYS && cumulativeReturn > -1
       ? (1 + cumulativeReturn) ** (365 / totalDays) - 1
       : null;
   const volatility = standardDeviation(returns);
@@ -674,7 +715,7 @@ function buildMetrics(
     date: snapshots[snapshots.length - 1].end,
     amount: snapshots[snapshots.length - 1].value,
   });
-  const moneyWeightedReturn = xirr(xirrFlows);
+  const moneyWeightedReturn = totalDays >= MIN_ANNUALIZATION_DAYS ? xirr(xirrFlows) : null;
   const excessDeviation = standardDeviation(excessReturns);
   const averageAnnualExcess =
     (excessReturns.reduce((sum, value) => sum + value, 0) / excessReturns.length) * periodsPerYear;
@@ -700,7 +741,9 @@ function buildMetrics(
   const formatRatio = (value: number | null) =>
     value === null || !Number.isFinite(value) ? '—' : formatNumber(value);
   const formatAnnualized = (value: number | null) =>
-    value === null || !Number.isFinite(value) ? '—' : formatPercent(value);
+    totalDays < MIN_ANNUALIZATION_DAYS
+      ? LESS_THAN_YEAR
+      : value === null || !Number.isFinite(value) ? '—' : formatPercent(value);
   const formatVolatility = (value: number | null) =>
     value === null || !Number.isFinite(value) ? '—' : formatPercent(value);
   const varAmount =
@@ -718,7 +761,9 @@ function buildMetrics(
       id: 'mwrXirr',
       label: 'MWR / XIRR',
       value:
-        moneyWeightedReturn === null
+        totalDays < MIN_ANNUALIZATION_DAYS
+          ? LESS_THAN_YEAR
+          : moneyWeightedReturn === null
           ? '— (XIRR не сошёлся)'
           : `${formatPercent(moneyWeightedReturn)} · потоки по середине периода`,
       raw: moneyWeightedReturn ?? undefined,

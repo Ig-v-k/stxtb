@@ -478,6 +478,7 @@ export function parseXtbWorkbook(
         ? fileCurrency
         : undefined;
   const positions: StatementPosition[] = [];
+  const cashFlows: Array<{ date: string; amount: number }> = [];
   if (openPositionTable) {
     for (const row of openPositionTable.rows) {
       const ticker = String(getCell(row, openPositionTable.headers, 'Ticker') ?? '').trim();
@@ -588,6 +589,9 @@ export function parseXtbWorkbook(
       if (label) {
         operationTotals.set(label, (operationTotals.get(label) ?? 0) + amount);
       }
+      if ((label === 'Пополнения' || label === 'Выводы') && time !== null) {
+        cashFlows.push({ date: new Date(time).toISOString().slice(0, 10), amount });
+      }
       if (/^(?:dividend|free funds interest|interest)$/.test(normalizedType)) {
         totalIncome += amount;
       }
@@ -663,6 +667,7 @@ export function parseXtbWorkbook(
     statistics,
     accountCurrency,
     positions,
+    cashFlows: cashFlows.length ? cashFlows : undefined,
     analysisError:
       !period && statistics.length === 0 && positions.length === 0
         ? 'В файле не найден период, денежные операции или открытые позиции.'

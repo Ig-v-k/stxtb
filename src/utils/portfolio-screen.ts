@@ -564,8 +564,8 @@ export function buildPortfolioScreenData(
     const dryMetrics: Metric[] = [
       getSourceMetric(latestReport, 'Unrealized PnL', /^(?!.*(?:%|процент)).*(?:unrealized|unrealised|нереализован|открыт.*(?:p.?l|прибыл))/i, latestReport.accountCurrency),
       getSourceMetric(latestReport, 'Unrealized PnL (%)', /(?:(?:unrealized|unrealised|нереализован|открыт.*(?:p.?l|прибыл)).*(?:%|процент)|(?:%|процент).*(?:unrealized|unrealised|нереализован))/i, undefined, true),
-      getSourceMetric(latestReport, 'Realized PnL', /^(?!.*(?:%|процент)).*(?:realized|realised|реализован|закрыт.*(?:p.?l|прибыл))/i, latestReport.accountCurrency),
-      getSourceMetric(latestReport, 'Realized PnL (%)', /(?:(?:realized|realised|реализован|закрыт.*(?:p.?l|прибыл)).*(?:%|процент)|(?:%|процент).*(?:realized|realised|реализован))/i, undefined, true),
+      getSourceMetric(latestReport, 'Realized PnL', /^(?!.*(?:%|процент))(?:.*[^a-zа-яё])?(?:realized|realised|реализован|закрыт.*(?:p.?l|прибыл))/i, latestReport.accountCurrency),
+      getSourceMetric(latestReport, 'Realized PnL (%)', /(?:(?:^|[^a-zа-яё])(?:realized|realised|реализован|закрыт.*(?:p.?l|прибыл)).*(?:%|процент)|(?:%|процент).*(?:^|[^a-zа-яё])(?:realized|realised|реализован))/i, undefined, true),
       getSourceMetric(latestReport, 'Общий доход', /общ.*доход|total income/i, latestReport.accountCurrency),
       { label: 'Contribution to Return', value: '— (нужны доходности позиций за период)' },
       getSourceMetric(latestReport, 'Yield on Cost', /yield on cost|доходность.*(?:цен|стоимост).*покуп|дивидендн.*цен.*приобрет/i, undefined, true),
