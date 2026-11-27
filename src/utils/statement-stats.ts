@@ -53,6 +53,14 @@ export type ParsedStatement = {
   hasOtherAssets?: boolean;
 };
 
+// PDF без текстового слоя (например, «Печать → Microsoft Print to PDF» сохраняет страницы картинками):
+// извлечённый текст пуст или почти пуст. Порог — 20 букв или цифр на весь документ.
+const MIN_TEXT_CHARACTERS = 20;
+
+export function hasExtractableText(text: string) {
+  return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= MIN_TEXT_CHARACTERS;
+}
+
 export function parsePeriodDate(value: string) {
   const trimmed = value.trim();
   const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(trimmed);
