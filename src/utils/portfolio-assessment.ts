@@ -9,6 +9,7 @@ export type Verdict = 'good' | 'neutral' | 'bad';
 export type AssessmentGroup = 'result' | 'risk' | 'diversification' | 'costs' | 'behavior';
 export type AssessmentRuleId =
   | 'excessVsMarket'
+  | 'excessVsMarketTotal'
   | 'excessVsCash'
   | 'timingGap'
   | 'drawdownVsMarket'
@@ -52,6 +53,8 @@ export const ASSESSMENT_GROUPS: AssessmentGroup[] = [
 export const ASSESSMENT_THRESHOLDS = {
   // SP500 во FRED — ценовой индекс без дивидендов (≈1,5% в год), поэтому зона «наравне» до +1,5 п.п.
   excessVsMarket: { good: 0.015, bad: 0 },
+  // Если во всех периодах бенчмарк включает дивиденды — симметричная зона «наравне» ±0,5 п.п.
+  excessVsMarketTotal: { good: 0.005, bad: -0.005 },
   // Премия за риск над 3-месячными T-bills, в год.
   excessVsCash: { good: 0.02, bad: 0 },
   // MWR − TWR, в год: отрицательный разрыв — пополнения пришлись перед слабыми периодами.
@@ -139,7 +142,9 @@ export function assessPortfolio(metrics: Metric[]): Assessment[] {
   const excessMarket = findRaw(metrics, 'alpha');
   if (excessMarket) {
     const value = excessMarket.raw!;
-    add('excessVsMarket', 'result', 'alpha', value, t.excessVsMarket,
+    const totalReturn = excessMarket.reference === 1;
+    add(totalReturn ? 'excessVsMarketTotal' : 'excessVsMarket', 'result', 'alpha', value,
+      totalReturn ? t.excessVsMarketTotal : t.excessVsMarket,
       { value: percent(value), abs: percent(Math.abs(value)) },
       confidence(excessMarket.samples, t.minReturnPeriods));
   }

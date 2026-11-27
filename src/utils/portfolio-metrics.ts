@@ -3,6 +3,7 @@ import { formatDecimal } from './number-format';
 import { parseStatisticNumber } from './statement-stats';
 import type { BenchmarkData, MarketDataPoint } from './benchmark-data';
 import { normalizeMetricId, type MetricId } from '../i18n/metric-localization';
+import { SP500_DIVIDEND_YIELDS, SP500_DIVIDENDS_LAST_MONTH } from './sp500-dividend-yields';
 
 export type Metric = {
   id?: MetricId;
@@ -181,6 +182,22 @@ const BENCHMARK_METRIC_LABELS = [
   'Brinson Selection',
 ];
 
+const DIVIDEND_YIELDS = new Map<string, number>(SP500_DIVIDEND_YIELDS);
+
+// Дивидендная доходность S&P 500 за период: годовая доходность месяца / 365 за каждый день.
+// null, если хотя бы для одного месяца нет данных (свежие месяцы не экстраполируются).
+function getDividendReturn(start: string, end: string) {
+  let total = 0;
+  for (let day = parseDate(start) + DAY_MS; day <= parseDate(end); day += DAY_MS) {
+    const annualYield = DIVIDEND_YIELDS.get(new Date(day).toISOString().slice(0, 7));
+    if (annualYield === undefined) {
+      return null;
+    }
+    total += annualYield / 365;
+  }
+  return total;
+}
+
 function lastPointOnOrBefore(points: MarketDataPoint[], date: string) {
   let match: MarketDataPoint | undefined;
   for (const point of points) {
@@ -265,12 +282,15 @@ export function getBenchmarkMetrics(
     if (!start || !end || !annualRate || start.value <= 0 || end.value <= 0) {
       return [];
     }
-    const marketReturn = end.value / start.value - 1;
+    // SP500 во FRED — ценовой индекс; дивиденды добавляются из встроенной таблицы, где она покрывает период.
+    const dividendReturn = getDividendReturn(period.start, period.end);
+    const marketReturn = end.value / start.value - 1 + (dividendReturn ?? 0);
     const riskFreeReturn = (annualRate.value / 100) * (period.days / 365);
     return Number.isFinite(marketReturn) && Number.isFinite(riskFreeReturn)
       ? [{
           portfolioReturn: period.value,
           marketReturn,
+          withDividends: dividendReturn !== null,
           riskFreeReturn,
           days: period.days,
           start: period.start,
@@ -278,9 +298,15 @@ export function getBenchmarkMetrics(
         }]
       : [];
   });
+  const dividendPeriods = observations.filter((item) => item.withDividends).length;
+  const dividendCoverage = observations.length ? dividendPeriods / observations.length : 0;
   const coverageStatusMetric: Metric = {
     ...statusMetric,
-    value: `${statusMetric.value} · покрытие ${formatNumber(observations.length)}/${formatNumber(periods.length)} периодов`,
+    value: `${statusMetric.value} · покрытие ${formatNumber(observations.length)}/${formatNumber(periods.length)} периодов · дивиденды ${
+      dividendCoverage === 1
+        ? 'учтены'
+        : `в ${formatNumber(dividendPeriods)}/${formatNumber(observations.length)} периодах`
+    } (Shiller, до ${SP500_DIVIDENDS_LAST_MONTH})`,
   };
   if (observations.length === 0) {
     return [
@@ -391,7 +417,7 @@ export function getBenchmarkMetrics(
   const samples = observations.length;
   const metrics: Metric[] = [
     {
-      // Не альфа в строгом смысле: разница доходностей с ценовым индексом S&P 500 (без дивидендов).
+      // Не альфа в строгом смысле: разница доходностей с S&P 500 (с дивидендами, где они есть в таблице).
       ...benchmarkMetric(
         'Alpha',
         portfolioGrowth - marketGrowth,
@@ -401,6 +427,8 @@ export function getBenchmarkMetrics(
           }${historyNote}`
       ),
       raw: annualExcessVsMarket ?? undefined,
+      // Доля периодов, где бенчмарк включает дивиденды: 1 — сравнение с полной доходностью.
+      reference: dividendCoverage,
       samples,
     },
     {
