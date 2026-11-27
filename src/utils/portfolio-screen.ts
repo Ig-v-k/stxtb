@@ -12,6 +12,15 @@ import {
 import { parseStatisticNumber } from './statement-stats';
 import { formatDecimal } from './number-format';
 import { normalizeMetricId } from '../i18n/metric-localization';
+import { assessPortfolio, summarizeAssessments } from './portfolio-assessment';
+
+const DAY_MS = 86_400_000;
+// ETF сам по себе диверсифицирован, поэтому не участвует в оценке концентрации на одной компании.
+const ETF_PATTERN = /\betf\b|\bucits\b|ishares|vanguard|spdr|xtrackers|amundi|invesco|lyxor|wisdomtree/i;
+
+function isEtf(position: StatementPosition) {
+  return ETF_PATTERN.test(position.assetClass) || ETF_PATTERN.test(position.instrumentName);
+}
 
 const PRIMARY_METRIC_PATTERNS = [
   /^(?:Снимков портфеля|Периодов с денежными потоками)$/i,
@@ -133,7 +142,7 @@ function formatStatisticValue(value: string, currency?: string, label?: string) 
   const trailingWhitespace = /\s+$/.exec(numericToken[0])?.[0] ?? '';
   const tokenEnd = numericToken.index + numericToken[0].length - trailingWhitespace.length;
   const sign = isProfitLoss && numericValue > 0 ? '+' : '';
-  return `${value.slice(0, numericToken.index)}${sign}${formatNumber(numericValue)}${trailingWhitespace}${value.slice(tokenEnd)}`;
+  return `${value.slice(0, numericToken.index)}${sign}${formatNumber(numericValue)}${value.slice(tokenEnd)}`;
 }
 
 function getSourceMetric(report: ImportedReport, label: string, pattern: RegExp, currency?: string, percentage = false): Metric {
@@ -200,13 +209,31 @@ function getPositionAnalysis(positions: StatementPosition[], accountCurrency?: s
       const shareDenominator = portfolioValueForWeight ?? grossValue;
       const topWeights = valuedPositions.map((item) => Math.abs(item.amount) / shareDenominator).sort((first, second) => second - first);
       const hhi = weights.reduce((sum, weight) => sum + weight ** 2, 0);
+      const etfShare =
+        valuedPositions
+          .filter((item) => isEtf(item.position))
+          .reduce((sum, item) => sum + Math.abs(item.amount), 0) / grossValue;
+      const stocks = valuedPositions.filter((item) => !isEtf(item.position));
+      const largestStock = stocks.length
+        ? stocks.reduce((first, second) => Math.abs(second.amount) > Math.abs(first.amount) ? second : first)
+        : null;
       concentrationMetrics.push(
         { label: 'HHI', value: `${formatNumber(hhi * 10_000)} / ${formatNumber(10_000)}` },
-        { label: 'Эфф. позиций', value: formatNumber(1 / hhi) },
+        { id: 'effectivePositions', label: 'Эфф. позиций', value: formatNumber(1 / hhi), raw: 1 / hhi, reference: etfShare },
         { label: portfolioValueForWeight !== null ? 'Топ-3 (доля счёта)' : 'Топ-3 (доля бумаг)', value: formatShare(topWeights.slice(0, 3).reduce((sum, weight) => sum + weight, 0) * 100) },
         { label: portfolioValueForWeight !== null ? 'Топ-1 (доля счёта)' : 'Топ-1 (доля бумаг)', value: formatShare((topWeights[0] ?? 0) * 100) },
         { label: portfolioValueForWeight !== null ? 'Топ-5 (доля счёта)' : 'Топ-5 (доля бумаг)', value: formatShare(topWeights.slice(0, 5).reduce((sum, weight) => sum + weight, 0) * 100) }
       );
+      if (largestStock) {
+        const share = Math.abs(largestStock.amount) / shareDenominator;
+        concentrationMetrics.push({
+          id: 'largestStock',
+          label: 'Крупнейшая акция (без ETF)',
+          value: `${largestStock.position.symbol} · ${formatShare(share * 100)}`,
+          raw: share,
+          note: largestStock.position.symbol,
+        });
+      }
       for (const item of valuedPositions) {
         concentrationMetrics.push({
           label: `Доля ${item.position.symbol} (${portfolioValueForWeight !== null ? 'сч.' : 'поз.'})`,
@@ -240,6 +267,35 @@ function splitPrimaryMetrics(metrics: Metric[]) {
     }
   }
   return { primaryMetrics, otherMetrics: metrics.filter((metric) => !selectedMetrics.has(metric)) };
+}
+
+// Метрики сделок хранятся в отчёте строками; для оценок добавляем числовые значения и число сделок.
+function withTradeValues(metrics: Metric[]): Metric[] {
+  const idOf = (metric: Metric) => metric.id ?? normalizeMetricId(metric.label);
+  const valueOf = (id: string) => {
+    const metric = metrics.find((item) => idOf(item) === id);
+    return metric ? parseStatisticNumber(metric.value) : null;
+  };
+  const trades = valueOf('closedTrades') ?? undefined;
+  const expectancy = valueOf('expectancy');
+  return metrics.map((metric) => {
+    const id = idOf(metric);
+    if (!['profitFactor', 'resultWithoutBestTrade', 'avgHoldingWinners', 'avgHoldingLosers'].includes(id)) {
+      return metric;
+    }
+    // Единицу «дн» отрезаем: точку из «дн.» parseStatisticNumber принял бы за разделитель.
+    const raw = parseStatisticNumber(metric.value.replace(/\s*дн\.?\s*$/, ''));
+    if (raw === null || !isMetricValueAvailable(metric.value)) return metric;
+    return {
+      ...metric,
+      id,
+      raw,
+      samples: trades,
+      // Для «без лучшей сделки» важно, был ли общий результат положительным (знак Expectancy).
+      reference: id === 'resultWithoutBestTrade' && expectancy !== null ? expectancy : metric.reference,
+      note: id === 'resultWithoutBestTrade' ? metric.value : metric.note,
+    };
+  });
 }
 
 type BenchmarkState = {
@@ -288,8 +344,8 @@ export function buildPortfolioScreenData(
       const statistic = getStatistic(latestReport, label);
       if (statistic && statistic !== accountValue) accountMetrics.push({ label: statistic.label, value: formatStatisticValue(statistic.value, latestReport.accountCurrency, statistic.label) });
     }
-    if (accountValueNumber !== null && freeFundsNumber !== null && accountValueNumber !== 0) accountMetrics.push({ label: 'Свободные средства', value: formatShare((freeFundsNumber / accountValueNumber) * 100) });
-    if (collateralNumber !== null && accountValueNumber !== null && accountValueNumber > 0) accountMetrics.push({ label: 'Обеспечение', value: formatShare((collateralNumber / accountValueNumber) * 100) });
+    if (accountValueNumber !== null && freeFundsNumber !== null && accountValueNumber !== 0) accountMetrics.push({ id: 'freeFunds', label: 'Свободные средства', value: formatShare((freeFundsNumber / accountValueNumber) * 100), raw: freeFundsNumber / accountValueNumber });
+    if (collateralNumber !== null && accountValueNumber !== null && accountValueNumber > 0) accountMetrics.push({ id: 'collateral', label: 'Обеспечение', value: formatShare((collateralNumber / accountValueNumber) * 100), raw: collateralNumber / accountValueNumber });
 
     for (const label of ['Прибыль / убыток', 'Дивиденды', 'Пополнения', 'Выводы', 'Комиссии', 'Свопы']) {
       const statistic = getStatistic(latestReport, label);
@@ -339,9 +395,33 @@ export function buildPortfolioScreenData(
     const feeTaxDrag = totalCosts === null
       ? '— (нет данных о комиссиях и налогах)'
       : `${formatMoney(totalCosts, latestReport.accountCurrency)}${accountValueNumber !== null && accountValueNumber > 0 ? ` · ${formatShare((totalCosts / accountValueNumber) * 100)} от стоимости счёта` : ''}`;
+    const periodDays =
+      latestReport.period?.kind === 'range'
+        ? Math.round((Date.parse(latestReport.period.end) - Date.parse(latestReport.period.start)) / DAY_MS) + 1
+        : null;
+    const annualFactor = periodDays !== null && periodDays > 0 ? 365 / periodDays : null;
+    const swaps = getStatisticMatching(latestReport, /своп|swap|rollover/i);
+    const swapAmount = swaps ? parseStatisticNumber(swaps.value) : null;
+    // Затраты, на которые инвестор влияет: комиссии и свопы (налоги не входят), в % от стоимости счёта в год.
+    const controllableCosts =
+      feeAmount === null && swapAmount === null
+        ? null
+        : Math.abs(feeAmount ?? 0) + Math.max(0, -(swapAmount ?? 0));
+    const costDrag =
+      controllableCosts !== null && annualFactor !== null && accountValueNumber !== null && accountValueNumber > 0
+        ? (controllableCosts / accountValueNumber) * annualFactor
+        : null;
     const tradedValue = getStatistic(latestReport, 'Объем сделок');
+    const tradedAmount = tradedValue ? parseStatisticNumber(tradedValue.value) : null;
+    // Приближение: делим на стоимость счёта на конец периода, а не на среднюю.
+    const turnover =
+      tradedAmount !== null && annualFactor !== null && accountValueNumber !== null && accountValueNumber > 0
+        ? (Math.abs(tradedAmount) / accountValueNumber) * annualFactor
+        : null;
     const turnoverRate = tradedValue
-      ? `${formatStatisticValue(tradedValue.value, latestReport.accountCurrency, tradedValue.label)} · — (нет средней стоимости счёта)`
+      ? turnover === null
+        ? `${formatStatisticValue(tradedValue.value, latestReport.accountCurrency, tradedValue.label)} · — (нет стоимости счёта или периода)`
+        : `${formatShare(turnover * 100)}/год · к конечной стоимости счёта`
       : '— (нет данных об обороте сделок)';
     const dryMetrics: Metric[] = [
       getSourceMetric(latestReport, 'Unrealized PnL', /^(?!.*(?:%|процент)).*(?:unrealized|unrealised|нереализован|открыт.*(?:p.?l|прибыл))/i, latestReport.accountCurrency),
@@ -359,8 +439,15 @@ export function buildPortfolioScreenData(
       getSourceMetric(latestReport, 'Profit Factor', /^profit factor$/i),
       getSourceMetric(latestReport, 'Payoff Ratio', /^payoff ratio$/i),
       getSourceMetric(latestReport, 'Expectancy', /^expectancy$/i, latestReport.accountCurrency),
-      { label: 'Turnover Rate', value: turnoverRate },
+      { id: 'turnoverRate', label: 'Turnover Rate', value: turnoverRate, raw: turnover ?? undefined },
       { label: 'Fee / Tax Drag', value: feeTaxDrag },
+      {
+        id: 'costDrag',
+        label: 'Затраты (комиссии + свопы), в год',
+        value: costDrag === null ? '— (нет комиссий, свопов или периода)' : `${formatShare(costDrag * 100)} от стоимости счёта`,
+        raw: costDrag ?? undefined,
+        samples: periodDays ?? undefined,
+      },
       getSourceMetric(latestReport, 'Средневзвешенный P/E', /(?:средневзвеш|weighted).*(?:p\s*\/?\s*e|price.?earnings)/i),
       getSourceMetric(latestReport, 'Средневзвешенный P/S', /(?:средневзвеш|weighted).*(?:p\s*\/?\s*s|price.?sales)/i),
       getSourceMetric(latestReport, 'Средневзвешенный P/B', /(?:средневзвеш|weighted).*(?:p\s*\/?\s*b|price.?book)/i),
@@ -374,16 +461,21 @@ export function buildPortfolioScreenData(
 
   const metrics = [
     ...metricGroups.flatMap((group) => group),
-    ...(latestReport ? getDynamicMetrics(sortedReports, latestReport.accountCurrency) : []),
+    ...(latestReport
+      ? getDynamicMetrics(sortedReports, latestReport.accountCurrency, benchmarkState.data?.riskFreeRates)
+      : []),
     ...(latestReport
       ? getBenchmarkMetrics(sortedReports, latestReport.accountCurrency, benchmarkState.data, benchmarkState.loading, benchmarkState.error, benchmarkState.stale)
       : []),
   ];
-  const availableMetrics = metrics.filter((metric) => isMetricValueAvailable(metric.value));
+  const availableMetrics = withTradeValues(metrics).filter((metric) => isMetricValueAvailable(metric.value));
   const split = splitPrimaryMetrics(availableMetrics);
+  const assessments = assessPortfolio(availableMetrics);
   return {
     primaryMetrics: split.primaryMetrics,
     otherMetrics: split.otherMetrics,
     availableMetricCount: availableMetrics.length,
+    assessments,
+    assessmentSummary: summarizeAssessments(assessments),
   };
 }

@@ -87,6 +87,13 @@ export type MetricId =
   | 'cvar95'
   | 'largestPosition'
   | 'positionShare'
+  | 'excessOverRiskFree'
+  | 'benchmarkMaxDrawdown'
+  | 'largestStock'
+  | 'costDrag'
+  | 'resultWithoutBestTrade'
+  | 'avgHoldingWinners'
+  | 'avgHoldingLosers'
   | 'unknown';
 
 const SOURCE_METRIC_IDS: Record<string, MetricId> = {
@@ -128,6 +135,10 @@ const SOURCE_METRIC_IDS: Record<string, MetricId> = {
   'Средневзвешенный P/B': 'weightedPB', 'Средневзвешенный EV/EBITDA': 'weightedEvEbitda',
   'Средневзвешенный ROE': 'weightedROE', 'Средневзвешенный Debt/Equity': 'weightedDebtEquity',
   'MWR / XIRR': 'mwrXirr', 'VaR 95% (период)': 'var95', 'CVaR 95% (период)': 'cvar95',
+  'Доходность сверх T-bills': 'excessOverRiskFree', 'Max Drawdown S&P 500': 'benchmarkMaxDrawdown',
+  'Крупнейшая акция (без ETF)': 'largestStock', 'Затраты (комиссии + свопы), в год': 'costDrag',
+  'Результат без лучшей сделки': 'resultWithoutBestTrade',
+  'Дней удержания: сделки в плюсе': 'avgHoldingWinners', 'Дней удержания: сделки в минусе': 'avgHoldingLosers',
 };
 
 const DESCRIPTION_KEYS: Partial<Record<MetricId, keyof typeof en.portfolio.descriptions>> = {
@@ -143,13 +154,17 @@ const DESCRIPTION_KEYS: Partial<Record<MetricId, keyof typeof en.portfolio.descr
   annualizedReturn: 'annualizedReturn', mwrXirr: 'moneyWeightedReturn', maxDrawdown: 'maxDrawdown',
   drawdownDuration: 'drawdownDuration', winRate: 'winRate', profitFactor: 'profitFactor',
   payoffRatio: 'payoffRatio', expectancy: 'expectancy',
+  alpha: 'alpha', sharpe: 'sharpe', excessOverRiskFree: 'excessOverRiskFree',
+  benchmarkMaxDrawdown: 'benchmarkMaxDrawdown', largestStock: 'largestStock', costDrag: 'costDrag',
+  resultWithoutBestTrade: 'resultWithoutBestTrade', avgHoldingWinners: 'avgHoldingWinners',
+  avgHoldingLosers: 'avgHoldingLosers',
 };
 
 export function normalizeMetricId(value: string): MetricId {
   const directId = value as MetricId;
   if (value in SOURCE_METRIC_IDS) return SOURCE_METRIC_IDS[value];
   if (value.includes('.')) return 'unknown';
-  if (/^(?:accountValue|netAssetValue|equity|balance|freeFunds|collateral|closedTrades|profitLoss|accountChange|dividends|deposits|withdrawals|fees|swaps|unrealizedPnl|unrealizedPnlPercent|realizedPnl|realizedPnlPercent|totalIncome|tradedVolume|securitiesValue|securitiesShare|positions|assetClasses|valued|unvalued|hhi|effectivePositions|topThreeAccount|topThreeSecurities|topOneAccount|topOneSecurities|topFiveAccount|topFiveSecurities|snapshots|cashFlowPeriods|cumulativeReturn|twr|cagr|annualizedReturn|annualizedVolatility|downsideDeviation|maxDrawdown|drawdownDuration|calmar|sharpe|sortino|omega|trackingError|informationRatio|upsideDownsideCapture|jensenAlpha|famaFrenchAlpha|brinsonAllocation|brinsonSelection|benchmarkFred|alpha|beta|rSquared|treynor|activeShare|contributionToReturn|yieldOnCost|currentDividendYield|sectorExposure|countryExposure|currencyExposure|winRate|profitFactor|payoffRatio|expectancy|turnoverRate|feeTaxDrag|weightedPE|weightedPS|weightedPB|weightedEvEbitda|weightedROE|weightedDebtEquity|mwrXirr|var95|cvar95|largestPosition|positionShare|unknown)$/.test(directId)) {
+  if (/^(?:accountValue|netAssetValue|equity|balance|freeFunds|collateral|closedTrades|profitLoss|accountChange|dividends|deposits|withdrawals|fees|swaps|unrealizedPnl|unrealizedPnlPercent|realizedPnl|realizedPnlPercent|totalIncome|tradedVolume|securitiesValue|securitiesShare|positions|assetClasses|valued|unvalued|hhi|effectivePositions|topThreeAccount|topThreeSecurities|topOneAccount|topOneSecurities|topFiveAccount|topFiveSecurities|snapshots|cashFlowPeriods|cumulativeReturn|twr|cagr|annualizedReturn|annualizedVolatility|downsideDeviation|maxDrawdown|drawdownDuration|calmar|sharpe|sortino|omega|trackingError|informationRatio|upsideDownsideCapture|jensenAlpha|famaFrenchAlpha|brinsonAllocation|brinsonSelection|benchmarkFred|alpha|beta|rSquared|treynor|activeShare|contributionToReturn|yieldOnCost|currentDividendYield|sectorExposure|countryExposure|currencyExposure|winRate|profitFactor|payoffRatio|expectancy|turnoverRate|feeTaxDrag|weightedPE|weightedPS|weightedPB|weightedEvEbitda|weightedROE|weightedDebtEquity|mwrXirr|var95|cvar95|largestPosition|positionShare|excessOverRiskFree|benchmarkMaxDrawdown|largestStock|costDrag|resultWithoutBestTrade|avgHoldingWinners|avgHoldingLosers|unknown)$/.test(directId)) {
     return directId;
   }
   return 'unknown';

@@ -47,6 +47,8 @@ export default function HomeScreen() {
       primaryMetrics={dashboard.primaryMetrics}
       otherMetrics={dashboard.otherMetrics}
       availableMetricCount={dashboard.availableMetricCount}
+      assessments={dashboard.assessments}
+      assessmentSummary={dashboard.assessmentSummary}
       selectedMetric={selectedMetric}
       onSelectMetric={setSelectedMetric}
       onCloseMetric={() => setSelectedMetric(null)}

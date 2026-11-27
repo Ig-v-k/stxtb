@@ -4,7 +4,19 @@ import { parseStatisticNumber } from './statement-stats';
 import type { BenchmarkData, MarketDataPoint } from './benchmark-data';
 import { normalizeMetricId, type MetricId } from '../i18n/metric-localization';
 
-export type Metric = { id?: MetricId; label: string; value: string };
+export type Metric = {
+  id?: MetricId;
+  label: string;
+  value: string;
+  /** Числовое значение для слоя оценок (доли, не проценты). */
+  raw?: number;
+  /** Значение для сравнения: бенчмарк, TWR, downside capture и т. п. */
+  reference?: number;
+  /** Число наблюдений (периодов, сделок, дней), на которых построено значение. */
+  samples?: number;
+  /** Текстовая подробность для оценки (тикер, исходная сумма). */
+  note?: string;
+};
 
 type Snapshot = {
   start: string;
@@ -154,6 +166,8 @@ function getReturnPeriods(snapshots: Snapshot[]): ReturnPeriod[] | null {
 
 const BENCHMARK_METRIC_LABELS = [
   'Alpha',
+  'Доходность сверх T-bills',
+  'Max Drawdown S&P 500',
   'Beta',
   'R²',
   'Tracking Error',
@@ -254,7 +268,14 @@ export function getBenchmarkMetrics(
     const marketReturn = end.value / start.value - 1;
     const riskFreeReturn = (annualRate.value / 100) * (period.days / 365);
     return Number.isFinite(marketReturn) && Number.isFinite(riskFreeReturn)
-      ? [{ portfolioReturn: period.value, marketReturn, riskFreeReturn, days: period.days }]
+      ? [{
+          portfolioReturn: period.value,
+          marketReturn,
+          riskFreeReturn,
+          days: period.days,
+          start: period.start,
+          end: period.end,
+        }]
       : [];
   });
   const coverageStatusMetric: Metric = {
@@ -278,6 +299,24 @@ export function getBenchmarkMetrics(
   const periodsPerYear = 365 / averagePeriodDays;
   const portfolioGrowth = portfolioReturns.reduce((growth, value) => growth * (1 + value), 1);
   const marketGrowth = marketReturns.reduce((growth, value) => growth * (1 + value), 1);
+  const riskFreeGrowth = observations.reduce(
+    (growth, item) => growth * (1 + item.riskFreeReturn),
+    1
+  );
+  const observedDays = observations.reduce((sum, item) => sum + item.days, 0);
+  const annualize = (growth: number) =>
+    growth > 0 && observedDays > 0 ? growth ** (365 / observedDays) - 1 : null;
+  const annualPortfolio = annualize(portfolioGrowth);
+  const annualMarket = annualize(marketGrowth);
+  const annualRiskFree = annualize(riskFreeGrowth);
+  const annualExcessVsMarket =
+    annualPortfolio !== null && annualMarket !== null ? annualPortfolio - annualMarket : null;
+  const annualExcessVsCash =
+    annualPortfolio !== null && annualRiskFree !== null ? annualPortfolio - annualRiskFree : null;
+  const marketDrawdown = getMaxDrawdown(
+    marketReturns,
+    [observations[0].start, ...observations.map((item) => item.end)]
+  ).maximum;
   const meanPortfolio = portfolioReturns.reduce((sum, value) => sum + value, 0) / observations.length;
   const meanMarket = marketReturns.reduce((sum, value) => sum + value, 0) / observations.length;
   const covariance =
@@ -349,12 +388,41 @@ export function getBenchmarkMetrics(
     observations.length < periods.length
       ? ` · ${formatNumber(observations.length)}/${formatNumber(periods.length)} периодов с данными бенчмарка`
       : '';
+  const samples = observations.length;
   const metrics: Metric[] = [
-    benchmarkMetric(
-      'Alpha',
-      portfolioGrowth - marketGrowth,
-      (value) => `${formatPercent(value)}${historyNote}`
-    ),
+    {
+      // Не альфа в строгом смысле: разница доходностей с ценовым индексом S&P 500 (без дивидендов).
+      ...benchmarkMetric(
+        'Alpha',
+        portfolioGrowth - marketGrowth,
+        (value) =>
+          `${formatPercent(value)}${
+            annualExcessVsMarket === null ? '' : ` · ${formatPercent(annualExcessVsMarket)}/год`
+          }${historyNote}`
+      ),
+      raw: annualExcessVsMarket ?? undefined,
+      samples,
+    },
+    {
+      ...benchmarkMetric(
+        'Доходность сверх T-bills',
+        annualExcessVsCash,
+        (value) => `${formatPercent(value)}/год · T-bill 3M`
+      ),
+      id: 'excessOverRiskFree',
+      raw: annualExcessVsCash ?? undefined,
+      samples,
+    },
+    {
+      ...benchmarkMetric(
+        'Max Drawdown S&P 500',
+        marketDrawdown,
+        (value) => `${formatPercent(value)} · те же даты`
+      ),
+      id: 'benchmarkMaxDrawdown',
+      raw: marketDrawdown,
+      samples,
+    },
     benchmarkMetric('Beta', beta, formats.ratio),
     benchmarkMetric(
       'R²',
@@ -379,6 +447,9 @@ export function getBenchmarkMetrics(
       value: `${upsideCapture === null ? '—' : formatPercent(upsideCapture)} / ${
         downsideCapture === null ? '—' : formatPercent(downsideCapture)
       }`,
+      raw: upsideCapture ?? undefined,
+      reference: downsideCapture ?? undefined,
+      samples,
     },
     {
       id: 'activeShare',
@@ -513,8 +584,33 @@ function getMaxDrawdown(returns: number[], dates: string[]) {
   return { maximum, duration: maximumDuration };
 }
 
-function buildMetrics(snapshots: Snapshot[], periods: ReturnPeriod[], currency?: string): Metric[] {
+// Безрисковая доходность каждого периода по ставке DGS3MO; null, если хотя бы для одного периода ставки нет.
+function getRiskFreeReturns(periods: ReturnPeriod[], riskFreeRates?: MarketDataPoint[]) {
+  if (!riskFreeRates || riskFreeRates.length === 0) {
+    return null;
+  }
+  const values: number[] = [];
+  for (const period of periods) {
+    const rate = lastPointOnOrBefore(riskFreeRates, period.end);
+    if (!rate) {
+      return null;
+    }
+    values.push((rate.value / 100) * (period.days / 365));
+  }
+  return values;
+}
+
+function buildMetrics(
+  snapshots: Snapshot[],
+  periods: ReturnPeriod[],
+  currency?: string,
+  riskFreeRates?: MarketDataPoint[]
+): Metric[] {
   const returns = periods.map((period) => period.value);
+  const riskFreeReturns = getRiskFreeReturns(periods, riskFreeRates);
+  const excessReturns = riskFreeReturns
+    ? returns.map((value, index) => value - riskFreeReturns[index])
+    : returns;
   const dates = [snapshots[0].end, ...periods.map((period) => period.end)];
   const totalDays = daysBetween(dates[0], dates[dates.length - 1]);
   const averagePeriodDays = periods.reduce((sum, period) => sum + period.days, 0) / periods.length;
@@ -551,9 +647,12 @@ function buildMetrics(snapshots: Snapshot[], periods: ReturnPeriod[], currency?:
     amount: snapshots[snapshots.length - 1].value,
   });
   const moneyWeightedReturn = xirr(xirrFlows);
+  const excessDeviation = standardDeviation(excessReturns);
+  const averageAnnualExcess =
+    (excessReturns.reduce((sum, value) => sum + value, 0) / excessReturns.length) * periodsPerYear;
   const sharpe =
-    annualizedVolatility && annualizedVolatility > 0
-      ? averageAnnualReturn / annualizedVolatility
+    excessDeviation && excessDeviation > 0
+      ? averageAnnualExcess / (excessDeviation * Math.sqrt(periodsPerYear))
       : null;
   const sortino =
     downsideDeviation > 0 ? averageAnnualReturn / downsideDeviation : null;
@@ -594,10 +693,19 @@ function buildMetrics(snapshots: Snapshot[], periods: ReturnPeriod[], currency?:
         moneyWeightedReturn === null
           ? '— (XIRR не сошёлся)'
           : `${formatPercent(moneyWeightedReturn)} · потоки по середине периода`,
+      raw: moneyWeightedReturn ?? undefined,
+      reference: annualizedReturn ?? undefined,
+      samples: periods.length,
     },
     { id: 'annualizedVolatility', label: 'Стандартное отклонение (год.)', value: formatVolatility(annualizedVolatility) },
     { id: 'downsideDeviation', label: 'Downside Deviation (год.)', value: formatVolatility(downsideDeviation) },
-    { id: 'maxDrawdown', label: 'Max Drawdown', value: formatPercent(drawdown.maximum) },
+    {
+      id: 'maxDrawdown',
+      label: 'Max Drawdown',
+      value: formatPercent(drawdown.maximum),
+      raw: drawdown.maximum,
+      samples: periods.length,
+    },
     { id: 'drawdownDuration', label: 'Drawdown Duration', value: `${formatNumber(drawdown.duration)} дн.` },
     {
       id: 'var95',
@@ -615,14 +723,27 @@ function buildMetrics(snapshots: Snapshot[], periods: ReturnPeriod[], currency?:
           ? '— (нужно не менее 20 периодов)'
         : `${formatPercent(Math.max(0, -cvar))} · ${formatCurrencyAmount(cvarAmount, currency)}`,
     },
-    { id: 'sharpe', label: 'Sharpe (безрисковая ставка 0%)', value: formatRatio(sharpe) },
+    {
+      id: 'sharpe',
+      label: 'Sharpe (безрисковая ставка 0%)',
+      value:
+        sharpe === null || !Number.isFinite(sharpe)
+          ? '—'
+          : `${formatRatio(sharpe)} · rf ${riskFreeReturns ? 'T-bill 3M' : '0%'}`,
+      raw: sharpe ?? undefined,
+      samples: periods.length,
+    },
     { id: 'sortino', label: 'Sortino (целевая доходность 0%)', value: formatRatio(sortino) },
     { id: 'calmar', label: 'Calmar', value: formatRatio(calmar) },
     { id: 'omega', label: 'Omega (порог 0%)', value: formatRatio(omega) },
   ];
 }
 
-export function getDynamicMetrics(reports: ImportedReport[], currency?: string): Metric[] {
+export function getDynamicMetrics(
+  reports: ImportedReport[],
+  currency?: string,
+  riskFreeRates?: MarketDataPoint[]
+): Metric[] {
   const snapshots = getSnapshots(reports, currency);
   const notAvailable = (reason: string): Metric[] =>
     [
@@ -658,5 +779,6 @@ export function getDynamicMetrics(reports: ImportedReport[], currency?: string):
     ];
   }
 
-  return buildMetrics(snapshots, periods, currency);
+  // Ставка DGS3MO — долларовая, поэтому для других валют Sharpe остаётся при rf 0%.
+  return buildMetrics(snapshots, periods, currency, currency === 'USD' ? riskFreeRates : undefined);
 }

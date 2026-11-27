@@ -8,7 +8,12 @@ import { normalizeMetricId } from '../i18n/metric-localization';
 type Cell = string | number | boolean | Date | null | undefined;
 type Row = Cell[];
 type Table = { headers: string[]; rows: Row[] };
-type Trade = { profit: number; purchaseValue: number | null };
+type Trade = {
+  profit: number;
+  purchaseValue: number | null;
+  openedAt: number | null;
+  closedAt: number | null;
+};
 
 const DAY_MS = 86_400_000;
 const EXCEL_EPOCH = Date.UTC(1899, 11, 30);
@@ -80,6 +85,31 @@ function toDate(value: Cell) {
     return parsePeriodDate(value) ?? null;
   }
   return null;
+}
+
+// Дата и время сделки в мс (UTC): число Excel с дробной частью или строка «2024-03-05 14:22:10» / «05.03.2024 14:22».
+function toTimestamp(value: Cell) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return EXCEL_EPOCH + value * DAY_MS;
+  }
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return value.getTime();
+  }
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match =
+    /(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(value) ??
+    /(\d{1,2})[./](\d{1,2})[./](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(value);
+  if (!match) {
+    return null;
+  }
+  const isoOrder = match[1].length === 4;
+  const year = Number(isoOrder ? match[1] : match[3]);
+  const month = Number(match[2]);
+  const day = Number(isoOrder ? match[3] : match[1]);
+  const time = Date.UTC(year, month - 1, day, Number(match[4] ?? 0), Number(match[5] ?? 0), Number(match[6] ?? 0));
+  return Number.isFinite(time) ? time : null;
 }
 
 function findPeriod(sheets: Row[][]): StatementPeriod | null {
@@ -168,6 +198,9 @@ function getClosedTrades(table: Table | null): Trade[] {
     return [{
       profit,
       purchaseValue: toNumber(getCell(row, table.headers, 'Purchase Value')),
+      // Названия колонок времени в выгрузках XTB различаются; если колонки нет, сроки удержания не считаются.
+      openedAt: toTimestamp(getCell(row, table.headers, 'Open Time', 'Open Time (UTC)', 'Open Date')),
+      closedAt: toTimestamp(getCell(row, table.headers, 'Close Time', 'Close Time (UTC)', 'Close Date')),
     }];
   });
 }
@@ -208,6 +241,31 @@ function addTradeMetrics(
   addStatistic(statistics, 'Profit Factor', profitFactor);
   addStatistic(statistics, 'Payoff Ratio', payoffRatio);
   addStatistic(statistics, 'Expectancy', formatMoney(expectancy, currency, true));
+
+  // Концентрация прибыли: остаётся ли результат положительным без одной лучшей сделки.
+  const totalProfit = trades.reduce((sum, trade) => sum + trade.profit, 0);
+  const bestProfit = Math.max(...trades.map((trade) => trade.profit));
+  if (trades.length >= 2 && bestProfit > 0) {
+    addStatistic(statistics, 'Результат без лучшей сделки', formatMoney(totalProfit - bestProfit, currency, true));
+  }
+
+  // Средний срок удержания прибыльных и убыточных сделок (эффект диспозиции).
+  const averageHoldingDays = (selected: Trade[]) => {
+    const durations = selected.flatMap((trade) =>
+      trade.openedAt !== null && trade.closedAt !== null && trade.closedAt >= trade.openedAt
+        ? [(trade.closedAt - trade.openedAt) / DAY_MS]
+        : []
+    );
+    return durations.length === selected.length && durations.length > 0
+      ? durations.reduce((sum, value) => sum + value, 0) / durations.length
+      : null;
+  };
+  const winnersHolding = averageHoldingDays(winners);
+  const losersHolding = averageHoldingDays(losers);
+  if (winnersHolding !== null && losersHolding !== null) {
+    addStatistic(statistics, 'Дней удержания: сделки в плюсе', `${formatAmount(winnersHolding)} дн`);
+    addStatistic(statistics, 'Дней удержания: сделки в минусе', `${formatAmount(losersHolding)} дн`);
+  }
 
   const purchaseValue = trades.reduce(
     (sum, trade) => sum + (trade.purchaseValue ?? 0),
