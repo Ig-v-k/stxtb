@@ -240,8 +240,10 @@ function formatStatisticValue(value: string, currency?: string, label?: string) 
   const hasPercent = /%|percent|процент/i.test(value);
   const numericValue = parseStatisticNumber(value);
   const isPercentage = /%|percent|процент|доходност|return|volatility|deviation|drawdown|capture|alpha/i.test(label ?? '');
-  const isMonetary = /p.?n.?l|profit|loss|income|dividend|deposit|withdraw|cash|balance|equity|account value|net asset value|collateral|margin|fee|commission|swap|turnover|volume|cost|expectancy|price|amount|tax|стоимост|баланс|прибыл|убыт|доход|дивиденд|пополн|вывод|средств|обеспеч|комис|своп|оборот|объем|налог/i.test(label ?? '');
-  const isProfitLoss = /p.?n.?l|profit|loss|результат|прибы|убыток|изменени/i.test(label ?? '');
+  // «Profit Factor» и «Payoff Ratio» — безразмерные отношения: без знака «+» и без валюты.
+  const isRatio = /factor|ratio/i.test(label ?? '');
+  const isMonetary = !isRatio && /p.?n.?l|profit|loss|income|dividend|deposit|withdraw|cash|balance|equity|account value|net asset value|collateral|margin|fee|commission|swap|turnover|volume|cost|expectancy|price|amount|tax|стоимост|баланс|прибыл|убыт|доход|дивиденд|пополн|вывод|средств|обеспеч|комис|своп|оборот|объем|налог/i.test(label ?? '');
+  const isProfitLoss = !isRatio && /p.?n.?l|profit|loss|результат|прибы|убыток|изменени/i.test(label ?? '');
   if (isPercentage && numericValue !== null && !hasPercent) {
     const sign = isProfitLoss && numericValue > 0 ? '+' : '';
     return `${sign}${formatNumber(numericValue)}%`;
@@ -270,7 +272,7 @@ function getSourceMetric(report: ImportedReport, label: string, pattern: RegExp,
     const value = parseStatisticNumber(statistic.value);
     const isProfitLoss = /p.?n.?l|profit|loss|результат|прибы|убыток/i.test(label);
     const sign = isProfitLoss && value !== null && value > 0 ? '+' : '';
-    return { id: normalizeMetricId(label), label, value: value === null ? statistic.value : `${sign}${formatNumber(value)}${statistic.value.includes('%') ? '' : '%'}` };
+    return { id: normalizeMetricId(label), label, value: value === null ? statistic.value : `${sign}${formatNumber(value)}%` };
   }
   return { id: normalizeMetricId(label), label, value: formatStatisticValue(statistic.value, currency, statistic.label) };
 }

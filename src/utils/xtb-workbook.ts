@@ -418,7 +418,7 @@ export function parseXtbWorkbook(
   const closedRows = rowsByName.get('closed positions') ?? [];
   const cashRows = rowsByName.get('cash operations') ?? [];
   const openRows = rowsByName.get('open positions') ?? [];
-  const period = findPeriod([closedRows, cashRows, openRows]);
+  let period = findPeriod([closedRows, cashRows, openRows]);
   const closedTable = getTable(closedRows, ['Ticker', 'Profit/Loss']);
   const cashTable = getTable(cashRows, ['Type', 'Amount']);
   const openPositionTable = getTable(openRows, [
@@ -550,6 +550,8 @@ export function parseXtbWorkbook(
     const operationTotals = new Map<string, number>();
     let totalIncome = 0;
     let tradedValue = 0;
+    let cashBalance = 0;
+    let firstOperation: { time: number; type: string } | null = null;
     for (const row of cashTable.rows) {
       const type = String(getCell(row, cashTable.headers, 'Type') ?? '').trim();
       const amount = toNumber(getCell(row, cashTable.headers, 'Amount'));
@@ -558,6 +560,15 @@ export function parseXtbWorkbook(
       }
 
       const normalizedType = normalize(type);
+      // Строка «Total» — итог листа, не операция.
+      if (normalizedType === 'total') {
+        continue;
+      }
+      cashBalance += amount;
+      const time = toTimestamp(getCell(row, cashTable.headers, 'Time'));
+      if (time !== null && (!firstOperation || time < firstOperation.time)) {
+        firstOperation = { time, type: normalizedType };
+      }
       const label =
         /dividend|дивиденд/.test(normalizedType)
           ? 'Дивиденды'
@@ -590,6 +601,27 @@ export function parseXtbWorkbook(
     }
     addStatistic(statistics, 'Общий доход', formatMoney(totalIncome, accountCurrency));
     addStatistic(statistics, 'Объем сделок', formatMoney(tradedValue, accountCurrency));
+
+    // Выгрузка за всю историю: сумма всех денежных операций = текущий остаток денег на счёте,
+    // а стоимость счёта = остаток + стоимость открытых позиций. Признаки полной истории:
+    // первая операция — пополнение, и до неё в периоде выгрузки больше месяца без операций.
+    // Тогда начало периода сдвигается на первую операцию, чтобы пересчёт «в год» не делил на пустые годы.
+    const openValue = accountCurrency ? openValueByCurrency.get(accountCurrency) : undefined;
+    const firstDate = firstOperation ? new Date(firstOperation.time).toISOString().slice(0, 10) : null;
+    if (
+      period?.kind === 'range' &&
+      firstOperation &&
+      firstDate &&
+      /deposit|top.?up|пополн/.test(firstOperation.type) &&
+      firstOperation.time - Date.parse(period.start) > 31 * DAY_MS &&
+      openValue !== undefined &&
+      cashBalance >= 0
+    ) {
+      addStatistic(statistics, 'Свободные средства', formatMoney(cashBalance, accountCurrency));
+      addStatistic(statistics, 'Стоимость счета', formatMoney(cashBalance + openValue, accountCurrency));
+      addStatistic(statistics, 'Стоимость счёта: расчёт', `остаток денег + позиции; вся история с ${firstDate}`);
+      period = { ...period, start: firstDate };
+    }
   }
 
   if (closedTable) {

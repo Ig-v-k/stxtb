@@ -100,12 +100,15 @@ const US_STOCKS: Record<string, Sector> = {
   XOM: EN, CVX: EN, COP: EN, OXY: EN, SLB: EN,
   LIN: MT, FCX: MT, NEM: MT, SHW: MT, DOW: MT,
   NEE: UT, DUK: UT, SO: UT,
-  AMT: RE, PLD: RE, O: RE, SPG: RE,
+  AMT: RE, PLD: RE, O: RE, SPG: RE, EPR: RE, OHI: RE,
+  // Ипотечные REIT с 2023 г. относятся к финансам (GICS).
+  NLY: FN,
 };
 
 // Американские депозитарные расписки: торгуются в USD, эмитент зарегистрирован в другой стране.
 const US_ADRS: Record<string, [Sector, string]> = {
   TSM: [IT, 'TW'], ASML: [IT, 'NL'], ARM: [IT, 'GB'], NVO: [HC, 'DK'], BABA: [CD, 'CN'], SHOP: [IT, 'CA'],
+  BTI: [ST, 'GB'],
 };
 
 const EU_STOCKS: Record<string, [Sector, string, string]> = {
