@@ -3,6 +3,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import { useColorScheme } from 'react-native';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
+import { OnlineLookupProvider } from '@/hooks/use-online-lookup';
 import { SessionReportsProvider } from '@/hooks/use-session-reports';
 import { LocalizationProvider } from '@/i18n/provider';
 
@@ -13,13 +14,15 @@ export default function RootLayout() {
   return (
     <LocalizationProvider>
       <SessionReportsProvider>
-        <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-          <AnimatedSplashOverlay />
-          <Stack screenOptions={{ headerShown: false }}>
-            <Stack.Screen name="(tabs)" />
-            <Stack.Screen name="settings" />
-          </Stack>
-        </ThemeProvider>
+        <OnlineLookupProvider>
+          <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
+            <AnimatedSplashOverlay />
+            <Stack screenOptions={{ headerShown: false }}>
+              <Stack.Screen name="(tabs)" />
+              <Stack.Screen name="settings" />
+            </Stack>
+          </ThemeProvider>
+        </OnlineLookupProvider>
       </SessionReportsProvider>
     </LocalizationProvider>
   );

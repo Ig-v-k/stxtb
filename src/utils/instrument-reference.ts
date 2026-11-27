@@ -1,4 +1,5 @@
 import type { StatementPosition } from './imported-files';
+import type { OnlineInstrument } from './online-instrument-lookup';
 
 // Встроенный справочник бумаг (уровень 1): классификация без отправки данных в интернет.
 // Обновляется вместе с приложением. Ключ — тикер в формате XTB («AAPL.US», «VWCE.DE»).
@@ -31,14 +32,15 @@ export type AssetType = (typeof ASSET_TYPES)[number];
 export type InstrumentInfo = {
   kind: 'stock' | 'etf';
   asset: AssetType;
-  region: Region;
+  /** Может отсутствовать у бумаги, уточнённой онлайн без страны. */
+  region?: Region;
   /** Для акций и секторных ETF; у широких ETF сектора нет. */
   sector?: Sector;
   /** Страна эмитента (ISO 3166-1 alpha-2), только для акций. */
   country?: string;
   /** Валюта котировки на бирже. */
   currency?: string;
-  source: 'reference' | 'isin';
+  source: 'reference' | 'online' | 'isin';
 };
 
 type Entry = Omit<InstrumentInfo, 'source'>;
@@ -174,16 +176,39 @@ export function getListingCurrency(position: StatementPosition, info: Instrument
   return suffix ? SUFFIX_CURRENCIES[suffix] : undefined;
 }
 
+export function isInReference(position: StatementPosition) {
+  const symbol = position.symbol.trim().toUpperCase();
+  return Boolean(REFERENCE[symbol] ?? (suffixOf(symbol) ? undefined : REFERENCE[`${symbol}.US`]));
+}
+
 /**
- * Классификация позиции. Сначала справочник; для неизвестной акции — страна по префиксу ISIN
- * (страна регистрации, без сектора). Для фондов ISIN не используется: IE/LU — это домициль, а не экспозиция.
+ * Классификация позиции: 1) встроенный справочник; 2) онлайн-данные (если пользователь их включил);
+ * 3) для акции — страна по префиксу ISIN (страна регистрации, без сектора).
+ * Для фондов ISIN не используется: IE/LU — это домициль, а не экспозиция.
+ * ETF, известный только по онлайн-типу, возвращает null: его регион и класс активов неизвестны.
  */
-export function lookupInstrument(position: StatementPosition, looksLikeEtf: boolean): InstrumentInfo | null {
+export function lookupInstrument(
+  position: StatementPosition,
+  looksLikeEtf: boolean,
+  online?: OnlineInstrument
+): InstrumentInfo | null {
   const symbol = position.symbol.trim().toUpperCase();
   const entry = REFERENCE[symbol] ?? (suffixOf(symbol) ? undefined : REFERENCE[`${symbol}.US`]);
   if (entry) return { ...entry, source: 'reference' };
-  if (looksLikeEtf) return null;
+  const isEtf = online?.kind ? online.kind === 'etf' : looksLikeEtf;
+  if (isEtf) return null;
   const isinCountry = /^([A-Z]{2})[A-Z0-9]{10}$/.exec(position.isin.trim().toUpperCase())?.[1];
+  if (online && (online.country || online.sector)) {
+    const country = online.country ?? isinCountry;
+    return {
+      kind: 'stock',
+      asset: 'equity',
+      sector: online.sector,
+      country,
+      region: country ? COUNTRY_REGIONS[country] : undefined,
+      source: 'online',
+    };
+  }
   const region = isinCountry ? COUNTRY_REGIONS[isinCountry] : undefined;
   if (!isinCountry || !region) return null;
   return { kind: 'stock', asset: 'equity', country: isinCountry, region, source: 'isin' };

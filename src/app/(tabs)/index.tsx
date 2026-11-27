@@ -1,10 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { PortfolioDashboard } from '@/components/portfolio-dashboard';
 import { useBenchmarkData } from '@/hooks/use-benchmark-data';
+import { useOnlineLookup } from '@/hooks/use-online-lookup';
 import { useSessionReports } from '@/hooks/use-session-reports';
 import { hasBenchmarkHistory, type Metric } from '@/utils/portfolio-metrics';
 import { buildPortfolioScreenData } from '@/utils/portfolio-screen';
+import { isInReference } from '@/utils/instrument-reference';
+import { getLookupKey } from '@/utils/online-instrument-lookup';
 import { formatReportPeriod } from '@/i18n/formatters';
 import { useLocalization } from '@/i18n/provider';
 
@@ -34,10 +37,25 @@ export default function HomeScreen() {
     )
   );
 
+  // Онлайн-уточнение (уровень 3) — только если пользователь включил его в настройках.
+  const onlineLookup = useOnlineLookup();
+  const { enabled: onlineEnabled, lookup: lookupOnline } = onlineLookup;
+  const unknownKeys = useMemo(
+    () =>
+      (latestReport?.positions ?? [])
+        .filter((position) => !isInReference(position))
+        .map(getLookupKey),
+    [latestReport]
+  );
+  useEffect(() => {
+    if (onlineEnabled && unknownKeys.length > 0) lookupOnline(unknownKeys);
+  }, [onlineEnabled, unknownKeys, lookupOnline]);
+
   const dashboard = buildPortfolioScreenData(
     sortedReports,
     latestReport,
-    benchmarkState
+    benchmarkState,
+    onlineEnabled ? onlineLookup.instruments : undefined
   );
 
   return (

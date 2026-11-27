@@ -21,6 +21,9 @@ import {
   SECTORS,
   type InstrumentInfo,
 } from './instrument-reference';
+import { getLookupKey, type OnlineInstrument } from './online-instrument-lookup';
+
+type OnlineData = Record<string, OnlineInstrument>;
 
 const DAY_MS = 86_400_000;
 // ETF сам по себе диверсифицирован, поэтому не участвует в оценке концентрации на одной компании.
@@ -30,9 +33,13 @@ function looksLikeEtf(position: StatementPosition) {
   return ETF_PATTERN.test(position.assetClass) || ETF_PATTERN.test(position.instrumentName);
 }
 
-function isEtf(position: StatementPosition) {
-  const info = lookupInstrument(position, looksLikeEtf(position));
-  return info ? info.kind === 'etf' : looksLikeEtf(position);
+// Классификация позиции: справочник → онлайн-данные (если включены) → эвристика по названию.
+function classifyPosition(position: StatementPosition, online?: OnlineData) {
+  const etfLike = looksLikeEtf(position);
+  const onlineEntry = online?.[getLookupKey(position)];
+  const info = lookupInstrument(position, etfLike, onlineEntry);
+  const etf = info ? info.kind === 'etf' : onlineEntry?.kind ? onlineEntry.kind === 'etf' : etfLike;
+  return { info, etf };
 }
 
 type ExposureItem = { position: StatementPosition; weight: number; info: InstrumentInfo | null; etf: boolean };
@@ -86,11 +93,14 @@ function getExposureMetrics(items: ExposureItem[], accountCurrency?: string): Me
   // global и developed сами диверсифицированы по странам, поэтому концентрацией не считаются.
   const topRegion = top(regions, REGIONS.filter((region) => !DIVERSIFIED_REGIONS.includes(region)));
   const covered = items.filter((item) => item.info).length;
+  const coveredOnline = items.filter((item) => item.info?.source === 'online').length;
   const metrics: Metric[] = [
     {
       id: 'referenceCoverage',
       label: 'Покрытие справочником',
-      value: `${formatNumber(covered)}/${formatNumber(items.length)} · ${formatShare(coverage * 100)} стоимости`,
+      value: `${formatNumber(covered)}/${formatNumber(items.length)} · ${formatShare(coverage * 100)} стоимости${
+        coveredOnline ? ` · онлайн: ${formatNumber(coveredOnline)}` : ''
+      }`,
       raw: coverage,
     },
   ];
@@ -265,7 +275,13 @@ function getSourceMetric(report: ImportedReport, label: string, pattern: RegExp,
   return { id: normalizeMetricId(label), label, value: formatStatisticValue(statistic.value, currency, statistic.label) };
 }
 
-function getPositionAnalysis(positions: StatementPosition[], accountCurrency?: string, accountValue?: number | null) {
+function getPositionAnalysis(
+  positions: StatementPosition[],
+  accountCurrency?: string,
+  accountValue?: number | null,
+  online?: OnlineData
+) {
+  const isEtf = (position: StatementPosition) => classifyPosition(position, online).etf;
   const valuedPositions = positions.flatMap((position) => {
     const amount = parseStatisticNumber(position.marketValue);
     if (amount === null) return [];
@@ -336,14 +352,8 @@ function getPositionAnalysis(positions: StatementPosition[], accountCurrency?: s
       exposureMetrics.push(
         ...getExposureMetrics(
           valuedPositions.map((item) => {
-            const etfLike = looksLikeEtf(item.position);
-            const info = lookupInstrument(item.position, etfLike);
-            return {
-              position: item.position,
-              weight: Math.abs(item.amount) / grossValue,
-              info,
-              etf: info ? info.kind === 'etf' : etfLike,
-            };
+            const { info, etf } = classifyPosition(item.position, online);
+            return { position: item.position, weight: Math.abs(item.amount) / grossValue, info, etf };
           }),
           accountCurrency
         )
@@ -433,7 +443,8 @@ type BenchmarkState = {
 export function buildPortfolioScreenData(
   sortedReports: ImportedReport[],
   latestReport: ImportedReport | undefined,
-  benchmarkState: BenchmarkState
+  benchmarkState: BenchmarkState,
+  online?: OnlineData
 ) {
   const metricGroups: Metric[][] = [];
   const positions = latestReport?.positions ?? [];
@@ -459,7 +470,7 @@ export function buildPortfolioScreenData(
     const previousAccountValueNumber = previousAccountValue
       ? parseStatisticNumber(previousAccountValue.value)
       : null;
-    const positionAnalysis = getPositionAnalysis(positions, latestReport.accountCurrency, accountValueNumber);
+    const positionAnalysis = getPositionAnalysis(positions, latestReport.accountCurrency, accountValueNumber, online);
     const accountMetrics: Metric[] = [];
     const resultMetrics: Metric[] = [];
     const positionMetrics: Metric[] = [];
