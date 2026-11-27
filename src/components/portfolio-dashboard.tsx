@@ -137,7 +137,13 @@ function getAssessmentText(assessment: Assessment, locale: Locale, messages: Loc
   const values = Object.fromEntries(
     Object.entries(assessment.params).map(([name, value]) => [
       name,
-      typeof value === 'number' ? formatNumber(value, locale) : value,
+      typeof value === 'number'
+        ? formatNumber(value, locale)
+        : name === 'sector'
+          ? (messages.reference.sectors as Record<string, string>)[value] ?? value
+          : name === 'region'
+            ? (messages.reference.regions as Record<string, string>)[value] ?? value
+            : value,
     ])
   );
   const text = interpolate(messages.assessment.rules[key], values);
@@ -231,12 +237,12 @@ function MetricList({
         <Pressable
           key={`${metric.label}-${index}`}
           accessibilityRole="button"
-          accessibilityLabel={`${localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label)}, ${metric.value}`}
+          accessibilityLabel={`${localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label, metric.note)}, ${metric.value}`}
           accessibilityHint={messages.portfolio.openMetricHint}
           onPress={() => onSelect(metric)}
           style={({ pressed }) => [styles.metricRow, pressed && styles.metricPressed]}>
           <ThemedText type="small" style={styles.metricLabel}>
-            {localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label)}
+            {localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label, metric.note)}
           </ThemedText>
           <ThemedText type="small" style={styles.metricValue}>{metric.value}</ThemedText>
         </Pressable>
@@ -272,7 +278,7 @@ function MetricDialog({
       <View style={styles.modalBackdrop}>
         <ThemedView type="backgroundElement" style={styles.metricDialog}>
           <ThemedText type="subtitle" style={styles.metricDialogTitle}>
-            {metric ? localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label) : ''}
+            {metric ? localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label, metric.note) : ''}
           </ThemedText>
           <ThemedText type="smallBold">{metric?.value}</ThemedText>
           <ThemedText type="small" themeColor="textSecondary">

@@ -94,6 +94,10 @@ export type MetricId =
   | 'resultWithoutBestTrade'
   | 'avgHoldingWinners'
   | 'avgHoldingLosers'
+  | 'referenceCoverage'
+  | 'sectorShare'
+  | 'regionShare'
+  | 'assetMixShare'
   | 'unknown';
 
 const SOURCE_METRIC_IDS: Record<string, MetricId> = {
@@ -139,6 +143,7 @@ const SOURCE_METRIC_IDS: Record<string, MetricId> = {
   'Крупнейшая акция (без ETF)': 'largestStock', 'Затраты (комиссии + свопы), в год': 'costDrag',
   'Результат без лучшей сделки': 'resultWithoutBestTrade',
   'Дней удержания: сделки в плюсе': 'avgHoldingWinners', 'Дней удержания: сделки в минусе': 'avgHoldingLosers',
+  'Покрытие справочником': 'referenceCoverage',
 };
 
 const DESCRIPTION_KEYS: Partial<Record<MetricId, keyof typeof en.portfolio.descriptions>> = {
@@ -158,20 +163,40 @@ const DESCRIPTION_KEYS: Partial<Record<MetricId, keyof typeof en.portfolio.descr
   benchmarkMaxDrawdown: 'benchmarkMaxDrawdown', largestStock: 'largestStock', costDrag: 'costDrag',
   resultWithoutBestTrade: 'resultWithoutBestTrade', avgHoldingWinners: 'avgHoldingWinners',
   avgHoldingLosers: 'avgHoldingLosers',
+  sectorExposure: 'sectorExposure', countryExposure: 'countryExposure', currencyExposure: 'currencyExposure',
+  referenceCoverage: 'referenceCoverage', sectorShare: 'sectorShare', regionShare: 'regionShare',
+  assetMixShare: 'assetMixShare',
 };
 
 export function normalizeMetricId(value: string): MetricId {
   const directId = value as MetricId;
   if (value in SOURCE_METRIC_IDS) return SOURCE_METRIC_IDS[value];
   if (value.includes('.')) return 'unknown';
-  if (/^(?:accountValue|netAssetValue|equity|balance|freeFunds|collateral|closedTrades|profitLoss|accountChange|dividends|deposits|withdrawals|fees|swaps|unrealizedPnl|unrealizedPnlPercent|realizedPnl|realizedPnlPercent|totalIncome|tradedVolume|securitiesValue|securitiesShare|positions|assetClasses|valued|unvalued|hhi|effectivePositions|topThreeAccount|topThreeSecurities|topOneAccount|topOneSecurities|topFiveAccount|topFiveSecurities|snapshots|cashFlowPeriods|cumulativeReturn|twr|cagr|annualizedReturn|annualizedVolatility|downsideDeviation|maxDrawdown|drawdownDuration|calmar|sharpe|sortino|omega|trackingError|informationRatio|upsideDownsideCapture|jensenAlpha|famaFrenchAlpha|brinsonAllocation|brinsonSelection|benchmarkFred|alpha|beta|rSquared|treynor|activeShare|contributionToReturn|yieldOnCost|currentDividendYield|sectorExposure|countryExposure|currencyExposure|winRate|profitFactor|payoffRatio|expectancy|turnoverRate|feeTaxDrag|weightedPE|weightedPS|weightedPB|weightedEvEbitda|weightedROE|weightedDebtEquity|mwrXirr|var95|cvar95|largestPosition|positionShare|excessOverRiskFree|benchmarkMaxDrawdown|largestStock|costDrag|resultWithoutBestTrade|avgHoldingWinners|avgHoldingLosers|unknown)$/.test(directId)) {
+  if (/^(?:accountValue|netAssetValue|equity|balance|freeFunds|collateral|closedTrades|profitLoss|accountChange|dividends|deposits|withdrawals|fees|swaps|unrealizedPnl|unrealizedPnlPercent|realizedPnl|realizedPnlPercent|totalIncome|tradedVolume|securitiesValue|securitiesShare|positions|assetClasses|valued|unvalued|hhi|effectivePositions|topThreeAccount|topThreeSecurities|topOneAccount|topOneSecurities|topFiveAccount|topFiveSecurities|snapshots|cashFlowPeriods|cumulativeReturn|twr|cagr|annualizedReturn|annualizedVolatility|downsideDeviation|maxDrawdown|drawdownDuration|calmar|sharpe|sortino|omega|trackingError|informationRatio|upsideDownsideCapture|jensenAlpha|famaFrenchAlpha|brinsonAllocation|brinsonSelection|benchmarkFred|alpha|beta|rSquared|treynor|activeShare|contributionToReturn|yieldOnCost|currentDividendYield|sectorExposure|countryExposure|currencyExposure|winRate|profitFactor|payoffRatio|expectancy|turnoverRate|feeTaxDrag|weightedPE|weightedPS|weightedPB|weightedEvEbitda|weightedROE|weightedDebtEquity|mwrXirr|var95|cvar95|largestPosition|positionShare|excessOverRiskFree|benchmarkMaxDrawdown|largestStock|costDrag|resultWithoutBestTrade|avgHoldingWinners|avgHoldingLosers|referenceCoverage|sectorShare|regionShare|assetMixShare|unknown)$/.test(directId)) {
     return directId;
   }
   return 'unknown';
 }
 
-export function localizeMetricLabel(metric: MetricId | string, locale: Locale, fallbackLabel?: string) {
+// Строки разбивки по справочнику: в note лежит ключ сектора, региона или класса активов.
+const BREAKDOWN_DICTIONARIES = {
+  sectorShare: 'sectors',
+  regionShare: 'regions',
+  assetMixShare: 'assets',
+} as const;
+
+export function localizeMetricLabel(
+  metric: MetricId | string,
+  locale: Locale,
+  fallbackLabel?: string,
+  note?: string
+) {
   const id = normalizeMetricId(metric);
+  if (note && (id === 'sectorShare' || id === 'regionShare' || id === 'assetMixShare')) {
+    const messages = getMessages(locale);
+    const dictionary: Record<string, string> = messages.reference[BREAKDOWN_DICTIONARIES[id]];
+    return messages.portfolio.metrics[id].replace('{name}', dictionary[note] ?? note);
+  }
   if (id === 'unknown') {
     if (/^Доля /.test(fallbackLabel ?? metric)) {
       const symbol = /^Доля (.+?) \(/.exec(fallbackLabel ?? metric)?.[1];

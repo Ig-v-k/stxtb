@@ -13,13 +13,121 @@ import { parseStatisticNumber } from './statement-stats';
 import { formatDecimal } from './number-format';
 import { normalizeMetricId } from '../i18n/metric-localization';
 import { assessPortfolio, summarizeAssessments } from './portfolio-assessment';
+import {
+  getListingCurrency,
+  DIVERSIFIED_REGIONS,
+  lookupInstrument,
+  REGIONS,
+  SECTORS,
+  type InstrumentInfo,
+} from './instrument-reference';
 
 const DAY_MS = 86_400_000;
 // ETF сам по себе диверсифицирован, поэтому не участвует в оценке концентрации на одной компании.
 const ETF_PATTERN = /\betf\b|\bucits\b|ishares|vanguard|spdr|xtrackers|amundi|invesco|lyxor|wisdomtree/i;
 
-function isEtf(position: StatementPosition) {
+function looksLikeEtf(position: StatementPosition) {
   return ETF_PATTERN.test(position.assetClass) || ETF_PATTERN.test(position.instrumentName);
+}
+
+function isEtf(position: StatementPosition) {
+  const info = lookupInstrument(position, looksLikeEtf(position));
+  return info ? info.kind === 'etf' : looksLikeEtf(position);
+}
+
+type ExposureItem = { position: StatementPosition; weight: number; info: InstrumentInfo | null; etf: boolean };
+
+function addShare(map: Map<string, number>, key: string, weight: number) {
+  map.set(key, (map.get(key) ?? 0) + weight);
+}
+
+function shareRows(id: 'sectorShare' | 'regionShare' | 'assetMixShare', label: string, map: Map<string, number>): Metric[] {
+  return Array.from(map.entries())
+    .filter(([, weight]) => weight > 0)
+    .sort((first, second) => second[1] - first[1])
+    .map(([key, weight]) => ({ id, label: `${label}: ${key}`, value: formatShare(weight * 100), raw: weight, note: key }));
+}
+
+// Экспозиции по сектору, региону, классу активов и валюте котировки — по встроенному справочнику, без сети.
+// Веса — доли в стоимости бумаг (не счёта).
+function getExposureMetrics(items: ExposureItem[], accountCurrency?: string): Metric[] {
+  const coverage = items.reduce((sum, item) => sum + (item.info ? item.weight : 0), 0);
+  const sectors = new Map<string, number>();
+  const regions = new Map<string, number>();
+  const assets = new Map<string, number>();
+  let currencyKnown = 0;
+  let foreignCurrency = 0;
+
+  for (const item of items) {
+    const { info, weight } = item;
+    const asset = info?.asset ?? (item.etf ? 'unknown' : 'equity');
+    addShare(assets, asset, weight);
+    if (asset !== 'equity') {
+      addShare(sectors, asset === 'unknown' ? 'unknown' : 'nonEquity', weight);
+      addShare(regions, asset === 'unknown' ? 'unknown' : 'nonEquity', weight);
+    } else {
+      addShare(sectors, info?.sector ?? (info?.kind === 'etf' ? 'broadEtf' : 'unknown'), weight);
+      addShare(regions, info?.region ?? 'unknown', weight);
+    }
+    const currency = getListingCurrency(item.position, info);
+    if (currency) {
+      currencyKnown += weight;
+      if (accountCurrency && currency !== accountCurrency) foreignCurrency += weight;
+    }
+  }
+
+  const top = (map: Map<string, number>, keys: readonly string[]) =>
+    Array.from(map.entries())
+      .filter(([key]) => keys.includes(key))
+      .reduce<[string, number] | null>((best, entry) => (!best || entry[1] > best[1] ? entry : best), null);
+  const sectorCoverage = 1 - (sectors.get('unknown') ?? 0);
+  const regionCoverage = 1 - (regions.get('unknown') ?? 0);
+  const topSector = top(sectors, SECTORS);
+  // global и developed сами диверсифицированы по странам, поэтому концентрацией не считаются.
+  const topRegion = top(regions, REGIONS.filter((region) => !DIVERSIFIED_REGIONS.includes(region)));
+  const covered = items.filter((item) => item.info).length;
+  const metrics: Metric[] = [
+    {
+      id: 'referenceCoverage',
+      label: 'Покрытие справочником',
+      value: `${formatNumber(covered)}/${formatNumber(items.length)} · ${formatShare(coverage * 100)} стоимости`,
+      raw: coverage,
+    },
+  ];
+  if (topSector) {
+    metrics.push({
+      id: 'sectorExposure',
+      label: 'Секторная экспозиция',
+      value: `макс. ${formatShare(topSector[1] * 100)} · данных ${formatShare(sectorCoverage * 100)}`,
+      raw: topSector[1],
+      reference: sectorCoverage,
+      note: topSector[0],
+    });
+  }
+  metrics.push(...shareRows('sectorShare', 'Сектор', sectors));
+  if (topRegion || regions.size > 0) {
+    metrics.push({
+      id: 'countryExposure',
+      label: 'Страновая экспозиция',
+      value: `макс. ${formatShare((topRegion?.[1] ?? 0) * 100)} · данных ${formatShare(regionCoverage * 100)}`,
+      raw: topRegion?.[1] ?? 0,
+      reference: regionCoverage,
+      note: topRegion?.[0],
+    });
+  }
+  metrics.push(...shareRows('regionShare', 'Регион', regions));
+  metrics.push(...shareRows('assetMixShare', 'Класс', assets));
+  if (accountCurrency && currencyKnown > 0) {
+    const share = foreignCurrency / currencyKnown;
+    metrics.push({
+      id: 'currencyExposure',
+      label: 'Валютная экспозиция',
+      value: `${formatShare(share * 100)} не в ${accountCurrency} · данных ${formatShare(currencyKnown * 100)}`,
+      raw: share,
+      reference: currencyKnown,
+    });
+  }
+  return metrics;
 }
 
 const PRIMARY_METRIC_PATTERNS = [
@@ -179,6 +287,7 @@ function getPositionAnalysis(positions: StatementPosition[], accountCurrency?: s
   const assetClasses = new Set(positions.map((position) => position.assetClass).filter(Boolean));
   const classMetrics: Metric[] = [];
   const concentrationMetrics: Metric[] = [];
+  const exposureMetrics: Metric[] = [];
 
   if (comparable && total !== null) {
     const totalsByClass = new Map<string, { amount: number; count: number }>();
@@ -224,6 +333,21 @@ function getPositionAnalysis(positions: StatementPosition[], accountCurrency?: s
         { label: portfolioValueForWeight !== null ? 'Топ-1 (доля счёта)' : 'Топ-1 (доля бумаг)', value: formatShare((topWeights[0] ?? 0) * 100) },
         { label: portfolioValueForWeight !== null ? 'Топ-5 (доля счёта)' : 'Топ-5 (доля бумаг)', value: formatShare(topWeights.slice(0, 5).reduce((sum, weight) => sum + weight, 0) * 100) }
       );
+      exposureMetrics.push(
+        ...getExposureMetrics(
+          valuedPositions.map((item) => {
+            const etfLike = looksLikeEtf(item.position);
+            const info = lookupInstrument(item.position, etfLike);
+            return {
+              position: item.position,
+              weight: Math.abs(item.amount) / grossValue,
+              info,
+              etf: info ? info.kind === 'etf' : etfLike,
+            };
+          }),
+          accountCurrency
+        )
+      );
       if (largestStock) {
         const share = Math.abs(largestStock.amount) / shareDenominator;
         concentrationMetrics.push({
@@ -253,6 +377,7 @@ function getPositionAnalysis(positions: StatementPosition[], accountCurrency?: s
     largest,
     classMetrics,
     concentrationMetrics,
+    exposureMetrics,
   };
 }
 
@@ -432,9 +557,6 @@ export function buildPortfolioScreenData(
       { label: 'Contribution to Return', value: '— (нужны доходности позиций за период)' },
       getSourceMetric(latestReport, 'Yield on Cost', /yield on cost|доходность.*(?:цен|стоимост).*покуп|дивидендн.*цен.*приобрет/i, undefined, true),
       getSourceMetric(latestReport, 'Текущая дивидендная доходность', /current.*(?:dividend )?yield|текущ.*дивидендн.*доходност/i, undefined, true),
-      { label: 'Секторная экспозиция', value: '— (нет классификации по секторам)' },
-      { label: 'Страновая экспозиция', value: '— (нет классификации по странам)' },
-      { label: 'Валютная экспозиция', value: '— (нет валюты каждой позиции)' },
       getSourceMetric(latestReport, 'Win Rate', /^win rate$/i, undefined, true),
       getSourceMetric(latestReport, 'Profit Factor', /^profit factor$/i),
       getSourceMetric(latestReport, 'Payoff Ratio', /^payoff ratio$/i),
@@ -456,7 +578,7 @@ export function buildPortfolioScreenData(
       getSourceMetric(latestReport, 'Средневзвешенный Debt/Equity', /(?:средневзвеш|weighted).*(?:debt\s*\/?\s*equity|долг.*капитал)/i),
     ];
 
-    metricGroups.push(accountMetrics, resultMetrics, positionMetrics, positionAnalysis.classMetrics, positionAnalysis.concentrationMetrics, additionalMetrics, dryMetrics);
+    metricGroups.push(accountMetrics, resultMetrics, positionMetrics, positionAnalysis.classMetrics, positionAnalysis.concentrationMetrics, positionAnalysis.exposureMetrics, additionalMetrics, dryMetrics);
   }
 
   const metrics = [

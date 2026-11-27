@@ -19,6 +19,9 @@ export type AssessmentRuleId =
   | 'singleStock'
   | 'effectivePositions'
   | 'cashShare'
+  | 'sectorConcentration'
+  | 'regionConcentration'
+  | 'conversionExposure'
   | 'costDrag'
   | 'turnover'
   | 'tradeEdge'
@@ -64,6 +67,14 @@ export const ASSESSMENT_THRESHOLDS = {
   // Если больше половины бумаг — ETF, число позиций не говорит о диверсификации.
   effectivePositionsMaxEtfShare: 0.5,
   cashShare: { good: 0.1, bad: 0.25 },
+  // Доля крупнейшего сектора в стоимости бумаг (широкие ETF по секторам не раскладываются).
+  sectorConcentration: { good: 0.3, bad: 0.45 },
+  // Доля крупнейшего недиверсифицированного региона (одна страна или регион).
+  regionConcentration: { good: 0.7, bad: 0.9 },
+  // Доля бумаг в валюте, отличной от валюты счёта: при сделках XTB конвертирует валюту за комиссию.
+  conversionExposure: 0.2,
+  // Ниже этой доли классифицированных бумаг оценка экспозиции считается неуверенной.
+  minExposureCoverage: 0.8,
   costDrag: { good: 0.003, bad: 0.01 },
   turnover: { good: 0.5, bad: 2 },
   tradeEdge: { good: 1.5, bad: 1 },
@@ -212,7 +223,34 @@ export function assessPortfolio(metrics: Metric[]): Assessment[] {
       { value: percent(cash.raw!) }, 'low');
   }
 
+  const exposureConfidence = (coverage: number | undefined): 'high' | 'low' =>
+    (coverage ?? 0) >= t.minExposureCoverage ? 'high' : 'low';
+  const sector = findRaw(metrics, 'sectorExposure');
+  if (sector && sector.note) {
+    add('sectorConcentration', 'diversification', 'sectorExposure', sector.raw!, t.sectorConcentration,
+      { value: percent(sector.raw!), sector: sector.note }, exposureConfidence(sector.reference));
+  }
+  const region = findRaw(metrics, 'countryExposure');
+  if (region && region.note) {
+    add('regionConcentration', 'diversification', 'countryExposure', region.raw!, t.regionConcentration,
+      { value: percent(region.raw!), region: region.note }, exposureConfidence(region.reference));
+  }
+
   // Затраты
+  const currency = findRaw(metrics, 'currencyExposure');
+  if (currency) {
+    // Не «плохо»: валютная бумага — осознанный выбор, но каждая сделка стоит конвертации.
+    const verdict: Verdict = currency.raw! <= t.conversionExposure ? 'good' : 'neutral';
+    result.push({
+      rule: 'conversionExposure',
+      group: 'costs',
+      metricId: 'currencyExposure',
+      verdict,
+      confidence: exposureConfidence(currency.reference),
+      params: { value: percent(currency.raw!) },
+      severity: 0,
+    });
+  }
   const costs = findRaw(metrics, 'costDrag');
   if (costs) {
     add('costDrag', 'costs', 'costDrag', costs.raw!, t.costDrag,
