@@ -12,6 +12,7 @@ import {
   normalizeMetricId,
 } from '@/i18n/metric-localization';
 import type { ImportedReport } from '@/utils/imported-files';
+import type { Assessment, GroupSummary, Verdict } from '@/utils/portfolio-assessment';
 import type { Metric } from '@/utils/portfolio-metrics';
 import { parseStatisticNumber } from '@/utils/statement-stats';
 import { ThemedText } from './themed-text';
@@ -23,6 +24,8 @@ type Props = {
   primaryMetrics: Metric[];
   otherMetrics: Metric[];
   availableMetricCount: number;
+  assessments: Assessment[];
+  assessmentSummary: { groups: GroupSummary[]; problems: Assessment[]; strengths: Assessment[] };
   selectedMetric: Metric | null;
   onSelectMetric: (metric: Metric) => void;
   onCloseMetric: () => void;
@@ -34,6 +37,8 @@ export function PortfolioDashboard({
   primaryMetrics,
   otherMetrics,
   availableMetricCount,
+  assessments,
+  assessmentSummary,
   selectedMetric,
   onSelectMetric,
   onCloseMetric,
@@ -81,6 +86,7 @@ export function PortfolioDashboard({
             </View>
           ) : (
             <View style={styles.dashboard}>
+              <AssessmentSection summary={assessmentSummary} />
               {primaryMetrics.length > 0 && (
                 <MetricSection
                   title={messages.portfolio.mainSection}
@@ -109,9 +115,89 @@ export function PortfolioDashboard({
       <MetricDialog
         metric={selectedMetric}
         metrics={metrics}
+        assessments={assessments}
         onClose={onCloseMetric}
       />
     </ThemedView>
+  );
+}
+
+const VERDICT_TONES: Record<Verdict, keyof typeof ASSESSMENT_COLORS> = {
+  good: 'positive',
+  neutral: 'caution',
+  bad: 'negative',
+};
+
+function capitalize(value: string) {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function getAssessmentText(assessment: Assessment, locale: Locale, messages: LocalizationMessages) {
+  const key = `${assessment.rule}${capitalize(assessment.verdict)}` as keyof LocalizationMessages['assessment']['rules'];
+  const values = Object.fromEntries(
+    Object.entries(assessment.params).map(([name, value]) => [
+      name,
+      typeof value === 'number'
+        ? formatNumber(value, locale)
+        : name === 'sector'
+          ? (messages.reference.sectors as Record<string, string>)[value] ?? value
+          : name === 'region'
+            ? (messages.reference.regions as Record<string, string>)[value] ?? value
+            : value,
+    ])
+  );
+  const text = interpolate(messages.assessment.rules[key], values);
+  return assessment.confidence === 'low' ? `${text} (${messages.assessment.lowConfidence})` : text;
+}
+
+function AssessmentSection({ summary }: { summary: Props['assessmentSummary'] }) {
+  const { locale, messages } = useLocalization();
+
+  return (
+    <View style={styles.section}>
+      <ThemedText type="smallBold" themeColor="textSecondary" style={styles.sectionTitle}>
+        {messages.assessment.title}
+      </ThemedText>
+      {summary.groups.length === 0 ? (
+        <ThemedText type="small" themeColor="textSecondary">{messages.assessment.empty}</ThemedText>
+      ) : (
+        <>
+          <View style={styles.metricList}>
+            {summary.groups.map((group) => (
+              <View key={group.group} style={styles.metricRow}>
+                <ThemedText type="small" style={styles.metricLabel}>
+                  {messages.assessment.groups[group.group]}
+                </ThemedText>
+                <ThemedText
+                  type="smallBold"
+                  style={[styles.metricValue, { color: ASSESSMENT_COLORS[VERDICT_TONES[group.verdict]] }]}>
+                  {messages.assessment.verdicts[group.verdict]}
+                  {group.confidence === 'low' ? ` (${messages.assessment.lowConfidence})` : ''}
+                </ThemedText>
+              </View>
+            ))}
+          </View>
+          {[
+            { title: messages.assessment.problems, items: summary.problems, tone: 'negative' as const },
+            { title: messages.assessment.strengths, items: summary.strengths, tone: 'positive' as const },
+          ]
+            .filter((list) => list.items.length > 0)
+            .map((list) => (
+              <View key={list.title} style={styles.assessment}>
+                <ThemedText type="smallBold" style={{ color: ASSESSMENT_COLORS[list.tone] }}>
+                  {list.title}
+                </ThemedText>
+                {list.items.map((item) => (
+                  <ThemedText key={`${item.rule}-${item.metricId}`} type="small">
+                    · {getAssessmentText(item, locale, messages)}
+                  </ThemedText>
+                ))}
+              </View>
+            ))}
+        </>
+      )}
+      <ThemedText type="small" themeColor="textSecondary">{messages.assessment.disclaimer}</ThemedText>
+    </View>
   );
 }
 
@@ -151,12 +237,12 @@ function MetricList({
         <Pressable
           key={`${metric.label}-${index}`}
           accessibilityRole="button"
-          accessibilityLabel={`${localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label)}, ${metric.value}`}
+          accessibilityLabel={`${localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label, metric.note)}, ${metric.value}`}
           accessibilityHint={messages.portfolio.openMetricHint}
           onPress={() => onSelect(metric)}
           style={({ pressed }) => [styles.metricRow, pressed && styles.metricPressed]}>
           <ThemedText type="small" style={styles.metricLabel}>
-            {localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label)}
+            {localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label, metric.note)}
           </ThemedText>
           <ThemedText type="small" style={styles.metricValue}>{metric.value}</ThemedText>
         </Pressable>
@@ -168,28 +254,46 @@ function MetricList({
 function MetricDialog({
   metric,
   metrics,
+  assessments,
   onClose,
 }: {
   metric: Metric | null;
   metrics: Metric[];
+  assessments: Assessment[];
   onClose: () => void;
 }) {
   const { locale, messages } = useLocalization();
   const tradeDetails = metric
     ? getTradeDetails(metric.label, metrics, locale, messages)
     : null;
+  const metricId = metric ? metric.id ?? normalizeMetricId(metric.label) : null;
+  // У доли кэша и маржи есть строка-сумма с тем же id; оценку показываем только у строки с числом.
+  const metricAssessments =
+    metric && (metric.raw !== undefined || !metrics.some((item) => item !== metric && item.id === metricId && item.raw !== undefined))
+      ? assessments.filter((item) => item.metricId === metricId)
+      : [];
 
   return (
     <Modal animationType="fade" transparent visible={metric !== null} onRequestClose={onClose}>
       <View style={styles.modalBackdrop}>
         <ThemedView type="backgroundElement" style={styles.metricDialog}>
           <ThemedText type="subtitle" style={styles.metricDialogTitle}>
-            {metric ? localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label) : ''}
+            {metric ? localizeMetricLabel(metric.id ?? normalizeMetricId(metric.label), locale, metric.label, metric.note) : ''}
           </ThemedText>
           <ThemedText type="smallBold">{metric?.value}</ThemedText>
           <ThemedText type="small" themeColor="textSecondary">
             {metric ? getLocalizedMetricDescription(metric.id ?? normalizeMetricId(metric.label), locale) : ''}
           </ThemedText>
+          {metricAssessments.map((item) => (
+            <View key={item.rule} style={styles.assessment}>
+              <ThemedText
+                type="smallBold"
+                style={{ color: ASSESSMENT_COLORS[VERDICT_TONES[item.verdict]] }}>
+                {messages.assessment.verdictLabel}: {messages.assessment.verdicts[item.verdict]}
+              </ThemedText>
+              <ThemedText type="small">{getAssessmentText(item, locale, messages)}</ThemedText>
+            </View>
+          ))}
           {tradeDetails && (
             <View style={styles.assessment}>
               <ThemedText

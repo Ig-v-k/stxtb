@@ -8,7 +8,12 @@ import { normalizeMetricId } from '../i18n/metric-localization';
 type Cell = string | number | boolean | Date | null | undefined;
 type Row = Cell[];
 type Table = { headers: string[]; rows: Row[] };
-type Trade = { profit: number; purchaseValue: number | null };
+type Trade = {
+  profit: number;
+  purchaseValue: number | null;
+  openedAt: number | null;
+  closedAt: number | null;
+};
 
 const DAY_MS = 86_400_000;
 const EXCEL_EPOCH = Date.UTC(1899, 11, 30);
@@ -80,6 +85,31 @@ function toDate(value: Cell) {
     return parsePeriodDate(value) ?? null;
   }
   return null;
+}
+
+// Дата и время сделки в мс (UTC): число Excel с дробной частью или строка «2024-03-05 14:22:10» / «05.03.2024 14:22».
+function toTimestamp(value: Cell) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return EXCEL_EPOCH + value * DAY_MS;
+  }
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return value.getTime();
+  }
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match =
+    /(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(value) ??
+    /(\d{1,2})[./](\d{1,2})[./](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec(value);
+  if (!match) {
+    return null;
+  }
+  const isoOrder = match[1].length === 4;
+  const year = Number(isoOrder ? match[1] : match[3]);
+  const month = Number(match[2]);
+  const day = Number(isoOrder ? match[3] : match[1]);
+  const time = Date.UTC(year, month - 1, day, Number(match[4] ?? 0), Number(match[5] ?? 0), Number(match[6] ?? 0));
+  return Number.isFinite(time) ? time : null;
 }
 
 function findPeriod(sheets: Row[][]): StatementPeriod | null {
@@ -168,6 +198,9 @@ function getClosedTrades(table: Table | null): Trade[] {
     return [{
       profit,
       purchaseValue: toNumber(getCell(row, table.headers, 'Purchase Value')),
+      // Названия колонок времени в выгрузках XTB различаются; если колонки нет, сроки удержания не считаются.
+      openedAt: toTimestamp(getCell(row, table.headers, 'Open Time', 'Open Time (UTC)', 'Open Date')),
+      closedAt: toTimestamp(getCell(row, table.headers, 'Close Time', 'Close Time (UTC)', 'Close Date')),
     }];
   });
 }
@@ -208,6 +241,31 @@ function addTradeMetrics(
   addStatistic(statistics, 'Profit Factor', profitFactor);
   addStatistic(statistics, 'Payoff Ratio', payoffRatio);
   addStatistic(statistics, 'Expectancy', formatMoney(expectancy, currency, true));
+
+  // Концентрация прибыли: остаётся ли результат положительным без одной лучшей сделки.
+  const totalProfit = trades.reduce((sum, trade) => sum + trade.profit, 0);
+  const bestProfit = Math.max(...trades.map((trade) => trade.profit));
+  if (trades.length >= 2 && bestProfit > 0) {
+    addStatistic(statistics, 'Результат без лучшей сделки', formatMoney(totalProfit - bestProfit, currency, true));
+  }
+
+  // Средний срок удержания прибыльных и убыточных сделок (эффект диспозиции).
+  const averageHoldingDays = (selected: Trade[]) => {
+    const durations = selected.flatMap((trade) =>
+      trade.openedAt !== null && trade.closedAt !== null && trade.closedAt >= trade.openedAt
+        ? [(trade.closedAt - trade.openedAt) / DAY_MS]
+        : []
+    );
+    return durations.length === selected.length && durations.length > 0
+      ? durations.reduce((sum, value) => sum + value, 0) / durations.length
+      : null;
+  };
+  const winnersHolding = averageHoldingDays(winners);
+  const losersHolding = averageHoldingDays(losers);
+  if (winnersHolding !== null && losersHolding !== null) {
+    addStatistic(statistics, 'Дней удержания: сделки в плюсе', `${formatAmount(winnersHolding)} дн`);
+    addStatistic(statistics, 'Дней удержания: сделки в минусе', `${formatAmount(losersHolding)} дн`);
+  }
 
   const purchaseValue = trades.reduce(
     (sum, trade) => sum + (trade.purchaseValue ?? 0),
@@ -360,7 +418,7 @@ export function parseXtbWorkbook(
   const closedRows = rowsByName.get('closed positions') ?? [];
   const cashRows = rowsByName.get('cash operations') ?? [];
   const openRows = rowsByName.get('open positions') ?? [];
-  const period = findPeriod([closedRows, cashRows, openRows]);
+  let period = findPeriod([closedRows, cashRows, openRows]);
   const closedTable = getTable(closedRows, ['Ticker', 'Profit/Loss']);
   const cashTable = getTable(cashRows, ['Type', 'Amount']);
   const openPositionTable = getTable(openRows, [
@@ -420,6 +478,7 @@ export function parseXtbWorkbook(
         ? fileCurrency
         : undefined;
   const positions: StatementPosition[] = [];
+  const cashFlows: Array<{ date: string; amount: number }> = [];
   if (openPositionTable) {
     for (const row of openPositionTable.rows) {
       const ticker = String(getCell(row, openPositionTable.headers, 'Ticker') ?? '').trim();
@@ -492,6 +551,8 @@ export function parseXtbWorkbook(
     const operationTotals = new Map<string, number>();
     let totalIncome = 0;
     let tradedValue = 0;
+    let cashBalance = 0;
+    let firstOperation: { time: number; type: string } | null = null;
     for (const row of cashTable.rows) {
       const type = String(getCell(row, cashTable.headers, 'Type') ?? '').trim();
       const amount = toNumber(getCell(row, cashTable.headers, 'Amount'));
@@ -500,6 +561,15 @@ export function parseXtbWorkbook(
       }
 
       const normalizedType = normalize(type);
+      // Строка «Total» — итог листа, не операция.
+      if (normalizedType === 'total') {
+        continue;
+      }
+      cashBalance += amount;
+      const time = toTimestamp(getCell(row, cashTable.headers, 'Time'));
+      if (time !== null && (!firstOperation || time < firstOperation.time)) {
+        firstOperation = { time, type: normalizedType };
+      }
       const label =
         /dividend|дивиденд/.test(normalizedType)
           ? 'Дивиденды'
@@ -519,6 +589,9 @@ export function parseXtbWorkbook(
       if (label) {
         operationTotals.set(label, (operationTotals.get(label) ?? 0) + amount);
       }
+      if ((label === 'Пополнения' || label === 'Выводы') && time !== null) {
+        cashFlows.push({ date: new Date(time).toISOString().slice(0, 10), amount });
+      }
       if (/^(?:dividend|free funds interest|interest)$/.test(normalizedType)) {
         totalIncome += amount;
       }
@@ -532,6 +605,27 @@ export function parseXtbWorkbook(
     }
     addStatistic(statistics, 'Общий доход', formatMoney(totalIncome, accountCurrency));
     addStatistic(statistics, 'Объем сделок', formatMoney(tradedValue, accountCurrency));
+
+    // Выгрузка за всю историю: сумма всех денежных операций = текущий остаток денег на счёте,
+    // а стоимость счёта = остаток + стоимость открытых позиций. Признаки полной истории:
+    // первая операция — пополнение, и до неё в периоде выгрузки больше месяца без операций.
+    // Тогда начало периода сдвигается на первую операцию, чтобы пересчёт «в год» не делил на пустые годы.
+    const openValue = accountCurrency ? openValueByCurrency.get(accountCurrency) : undefined;
+    const firstDate = firstOperation ? new Date(firstOperation.time).toISOString().slice(0, 10) : null;
+    if (
+      period?.kind === 'range' &&
+      firstOperation &&
+      firstDate &&
+      /deposit|top.?up|пополн/.test(firstOperation.type) &&
+      firstOperation.time - Date.parse(period.start) > 31 * DAY_MS &&
+      openValue !== undefined &&
+      cashBalance >= 0
+    ) {
+      addStatistic(statistics, 'Свободные средства', formatMoney(cashBalance, accountCurrency));
+      addStatistic(statistics, 'Стоимость счета', formatMoney(cashBalance + openValue, accountCurrency));
+      addStatistic(statistics, 'Стоимость счёта: расчёт', `остаток денег + позиции; вся история с ${firstDate}`);
+      period = { ...period, start: firstDate };
+    }
   }
 
   if (closedTable) {
@@ -573,6 +667,7 @@ export function parseXtbWorkbook(
     statistics,
     accountCurrency,
     positions,
+    cashFlows: cashFlows.length ? cashFlows : undefined,
     analysisError:
       !period && statistics.length === 0 && positions.length === 0
         ? 'В файле не найден период, денежные операции или открытые позиции.'

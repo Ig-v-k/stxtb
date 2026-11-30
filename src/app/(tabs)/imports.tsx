@@ -31,7 +31,7 @@ import { useLocalization, type Locale } from '@/i18n/provider';
 import type { LocalizationMessages } from '@/i18n/translations';
 import type { ImportedReport, StatementPeriod } from '@/utils/imported-files';
 import { sanitizeImportedFileName } from '@/utils/imported-files';
-import { parseStatement } from '@/utils/statement-stats';
+import { hasExtractableText, parseStatement } from '@/utils/statement-stats';
 import { parseXtbWorkbook } from '@/utils/xtb-workbook';
 
 function formatFileSize(
@@ -194,7 +194,9 @@ export default function ImportsScreen() {
         if (isAvailable()) {
           const text = await extractPdfText(file.uri);
           statement = parseStatement(text, file.name);
-          if (statement.statistics.length === 0 && statement.positions.length === 0) {
+          if (!hasExtractableText(text)) {
+            analysisIssue = 'no-text';
+          } else if (statement.statistics.length === 0 && statement.positions.length === 0) {
             analysisIssue = 'no-metrics';
           }
         } else {
@@ -351,7 +353,9 @@ export default function ImportsScreen() {
                         <ThemedText type="small" themeColor="textSecondary">
                           {report.analysisIssue === 'no-metrics'
                             ? messages.imports.noMetricsError
-                            : messages.imports.developmentBuildError}
+                            : report.analysisIssue === 'no-text'
+                              ? messages.imports.noTextError
+                              : messages.imports.developmentBuildError}
                         </ThemedText>
                       )}
                       {report.analysisError && (

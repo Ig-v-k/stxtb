@@ -56,6 +56,12 @@ export type ImportedReport = {
   accountCurrency?: string;
   positions?: StatementPosition[];
   hasOtherAssets?: boolean;
-  analysisIssue?: 'no-metrics' | 'pdf-unavailable';
+  analysisIssue?: 'no-metrics' | 'no-text' | 'pdf-unavailable';
   analysisError?: string;
+  /**
+   * Датированные пополнения (+) и выводы (−) в валюте счёта — из XLSX «Cash Operations».
+   * Внутренние переводы между субсчетами не входят. Используются, чтобы дополнить снимки
+   * стоимости счёта из PDF, в которых денежных потоков нет.
+   */
+  cashFlows?: Array<{ date: string; amount: number }>;
 };
